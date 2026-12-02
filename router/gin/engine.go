@@ -28,11 +28,6 @@ type EngineOptions struct {
 	Writer    io.Writer
 	Formatter gin.LogFormatter
 	Health    <-chan string
-	// PropagateAbortHandler lets a handler abort the response by panicking with
-	// http.ErrAbortHandler, as net/http documents: the HTTP/1 connection is closed without
-	// finishing the response, and the HTTP/2 stream is reset. When false (the default), gin's
-	// recovery swallows that panic and the response is finished as if it were complete.
-	PropagateAbortHandler bool
 }
 
 // NewEngine returns an initialized gin engine
@@ -94,10 +89,8 @@ func NewEngine(cfg config.ServiceConfig, opt EngineOptions) *gin.Engine {
 		c.Header(server.CompleteResponseHeaderName, server.HeaderIncompleteResponseValue)
 	})
 
-	if opt.PropagateAbortHandler {
-		// first in the chain, so the access log still records the aborted requests
-		engine.Use(propagateAbortHandler)
-	}
+	// first in the chain, so the access log still records the aborted requests
+	engine.Use(abortResponses)
 
 	if !ginOptions.DisableAccessLog {
 		engine.Use(
@@ -109,10 +102,6 @@ func NewEngine(cfg config.ServiceConfig, opt EngineOptions) *gin.Engine {
 		)
 	}
 	engine.Use(gin.Recovery())
-
-	if opt.PropagateAbortHandler {
-		engine.Use(catchAbortHandler)
-	}
 
 	if !ginOptions.DisablePathDecoding {
 		engine.Use(paramChecker())
@@ -130,30 +119,21 @@ func NewEngine(cfg config.ServiceConfig, opt EngineOptions) *gin.Engine {
 	return engine
 }
 
-// catchAbortHandler stops an http.ErrAbortHandler panic before gin's recovery, which would log
-// it as a broken pipe and let the response finish, and records it for propagateAbortHandler.
-// Any other panic goes on to gin's recovery.
-func catchAbortHandler(c *gin.Context) {
-	defer func() {
-		r := recover()
-		if r == nil {
-			return
-		}
-		if r != http.ErrAbortHandler {
-			panic(r)
-		}
-		c.Error(http.ErrAbortHandler)
-		c.Abort()
-	}()
-	c.Next()
+var errAbortResponse = errors.New("response aborted")
+
+// AbortResponse aborts the response once the handlers return: the HTTP/1 connection is closed
+// without finishing the response and the HTTP/2 stream is reset, so the client can tell that
+// the response is incomplete. It relies on the engines created by NewEngine; elsewhere it only
+// aborts the context.
+func AbortResponse(c *gin.Context) {
+	c.Error(errAbortResponse)
+	c.Abort()
 }
 
-// propagateAbortHandler panics again with the http.ErrAbortHandler recorded by
-// catchAbortHandler, out of gin's recovery, so net/http aborts the response
-func propagateAbortHandler(c *gin.Context) {
+func abortResponses(c *gin.Context) {
 	c.Next()
 	for _, err := range c.Errors {
-		if err.Err == http.ErrAbortHandler {
+		if err.Err == errAbortResponse {
 			panic(http.ErrAbortHandler)
 		}
 	}

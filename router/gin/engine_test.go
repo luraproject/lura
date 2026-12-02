@@ -90,32 +90,26 @@ func TestNewEngine_paramsAreChecked(t *testing.T) {
 	assertResponse("/user/123%23/public", http.StatusBadRequest, "error: encoded url params")
 }
 
-func TestNewEngine_propagateAbortHandler(t *testing.T) {
+func TestAbortResponse(t *testing.T) {
 	defer func(w io.Writer) { gin.DefaultErrorWriter = w }(gin.DefaultErrorWriter)
+	gin.DefaultErrorWriter = io.Discard
 
 	for _, tc := range []struct {
-		name      string
-		propagate bool
-		http2     bool
+		name    string
+		http2   bool
+		handler gin.HandlerFunc
+		wantErr bool
 	}{
-		{name: "disabled"},
-		{name: "disabled http2", http2: true},
-		{name: "enabled", propagate: true},
-		{name: "enabled http2", propagate: true, http2: true},
+		{name: "aborted", handler: abortingHandler, wantErr: true},
+		{name: "aborted http2", http2: true, handler: abortingHandler, wantErr: true},
+		{name: "complete", handler: streamingHandler},
+		// gin's recovery still swallows it, as before
+		{name: "panic with http.ErrAbortHandler", handler: abortHandlerPanicHandler},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			recoveryLog := new(bytes.Buffer)
-			gin.DefaultErrorWriter = recoveryLog
 			accessLog := new(bytes.Buffer)
-			engine := NewEngine(
-				config.ServiceConfig{},
-				EngineOptions{Writer: accessLog, PropagateAbortHandler: tc.propagate},
-			)
-			engine.GET("/stream", func(c *gin.Context) {
-				c.String(http.StatusOK, "hello")
-				c.Writer.Flush()
-				panic(http.ErrAbortHandler)
-			})
+			engine := NewEngine(config.ServiceConfig{}, EngineOptions{Writer: accessLog})
+			engine.GET("/stream", tc.handler)
 
 			s := httptest.NewUnstartedServer(engine)
 			s.EnableHTTP2 = tc.http2
@@ -136,10 +130,10 @@ func TestNewEngine_propagateAbortHandler(t *testing.T) {
 			}
 
 			b, err := io.ReadAll(resp.Body)
-			if tc.propagate && err == nil {
+			if tc.wantErr && err == nil {
 				t.Error("the client read the aborted response without error")
 			}
-			if !tc.propagate && err != nil {
+			if !tc.wantErr && err != nil {
 				t.Errorf("unexpected error reading the response body: %s", err.Error())
 			}
 			if string(b) != "hello" {
@@ -151,38 +145,21 @@ func TestNewEngine_propagateAbortHandler(t *testing.T) {
 			if !strings.Contains(accessLog.String(), "/stream") {
 				t.Errorf("the access log does not record the request: %s", accessLog.String())
 			}
-			// gin's recovery logs the panic as a broken pipe unless it is propagated
-			if logged := strings.Contains(recoveryLog.String(), http.ErrAbortHandler.Error()); logged == tc.propagate {
-				t.Errorf("unexpected recovery log: '%s'", recoveryLog.String())
-			}
 		})
 	}
 }
 
-func TestNewEngine_propagateAbortHandlerKeepsRecovery(t *testing.T) {
-	defer func(w io.Writer) { gin.DefaultErrorWriter = w }(gin.DefaultErrorWriter)
-	recoveryLog := new(bytes.Buffer)
-	gin.DefaultErrorWriter = recoveryLog
-
-	engine := NewEngine(
-		config.ServiceConfig{},
-		EngineOptions{Writer: io.Discard, PropagateAbortHandler: true},
-	)
-	engine.GET("/panic", panickingHandler)
-
-	req, _ := http.NewRequest("GET", "/panic", http.NoBody)
-	w := httptest.NewRecorder()
-	engine.ServeHTTP(w, req)
-
-	if sc := w.Result().StatusCode; sc != http.StatusInternalServerError {
-		t.Errorf("unexpected status code: %d (expected %d)", sc, http.StatusInternalServerError)
-	}
-	// the stack trace still shows where the handler panicked
-	if !strings.Contains(recoveryLog.String(), "panickingHandler") {
-		t.Errorf("the recovery log does not show the panicking handler: %s", recoveryLog.String())
-	}
+func streamingHandler(c *gin.Context) {
+	c.String(http.StatusOK, "hello")
+	c.Writer.Flush()
 }
 
-func panickingHandler(_ *gin.Context) {
-	panic("boom")
+func abortingHandler(c *gin.Context) {
+	streamingHandler(c)
+	AbortResponse(c)
+}
+
+func abortHandlerPanicHandler(c *gin.Context) {
+	streamingHandler(c)
+	panic(http.ErrAbortHandler)
 }
