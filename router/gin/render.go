@@ -161,7 +161,11 @@ func noopRender(c *gin.Context, response *proxy.Response) {
 	if response.Io == nil {
 		return
 	}
-	io.Copy(c.Writer, response.Io)
+	// a body cut half way must not reach the client as a complete response, but a client
+	// that is gone has nothing to abort
+	if _, err := io.Copy(c.Writer, response.Io); err != nil && c.Request.Context().Err() == nil {
+		AbortResponse(c)
+	}
 }
 
 var emptyResponse = gin.H{}
