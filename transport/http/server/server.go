@@ -286,7 +286,9 @@ func parseTLSVersion(key string) uint16 {
 func parseCurveIDs(curvePreferences []uint16) []tls.CurveID {
 	l := len(curvePreferences)
 	if l == 0 {
-		return defaultCurves
+		// let crypto/tls use its own defaults, which include the
+		// post-quantum X25519MLKEM768 key exchange since go 1.24
+		return nil
 	}
 
 	curves := make([]tls.CurveID, len(curvePreferences))
@@ -311,11 +313,6 @@ func parseCipherSuites(cipherSuites []uint16) []uint16 {
 
 var (
 	onceTransportConfig sync.Once
-	defaultCurves       = []tls.CurveID{
-		tls.CurveP521,
-		tls.CurveP384,
-		tls.CurveP256,
-	}
 	defaultCipherSuites = []uint16{
 		tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
 		tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,

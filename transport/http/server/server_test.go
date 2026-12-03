@@ -435,6 +435,10 @@ func Test_parseTLSVersion(t *testing.T) {
 }
 
 func Test_parseCurveIDs(t *testing.T) {
+	if cs := parseCurveIDs(nil); cs != nil {
+		t.Errorf("unexpected default curves %v. expected: nil", cs)
+	}
+
 	original := []uint16{1, 2, 3}
 	cs := parseCurveIDs(original)
 	for k, v := range cs {
