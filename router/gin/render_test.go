@@ -5,12 +5,15 @@ package gin
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -533,4 +536,102 @@ func TestRender_noop_nilResponse(t *testing.T) {
 	if w.Result().StatusCode != http.StatusInternalServerError {
 		t.Error("Unexpected status code:", w.Result().StatusCode)
 	}
+}
+
+func TestRender_noop_cutBody(t *testing.T) {
+	longPrefix := strings.Repeat("a", 64*1024)
+	for _, tc := range []struct {
+		name   string
+		http2  bool
+		prefix string
+		cut    bool
+	}{
+		{name: "complete", prefix: "hello"},
+		{name: "complete http2", http2: true, prefix: "hello"},
+		// the cut happens before net/http sends anything: the client gets no response at all
+		{name: "cut before the first write", prefix: "hello", cut: true},
+		{name: "cut before the first write http2", http2: true, prefix: "hello", cut: true},
+		{name: "cut mid stream", prefix: longPrefix, cut: true},
+		{name: "cut mid stream http2", http2: true, prefix: longPrefix, cut: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := httptest.NewUnstartedServer(noopEngine(func() io.Reader {
+				if !tc.cut {
+					return strings.NewReader(tc.prefix)
+				}
+				return io.MultiReader(strings.NewReader(tc.prefix), iotest.ErrReader(errors.New("backend gone")))
+			}))
+			s.EnableHTTP2 = tc.http2
+			if tc.http2 {
+				s.StartTLS()
+			} else {
+				s.Start()
+			}
+			defer s.Close()
+
+			resp, err := s.Client().Get(s.URL + "/noop")
+			if err != nil {
+				if !tc.cut {
+					t.Fatal(err)
+				}
+				return
+			}
+			defer resp.Body.Close()
+			if tc.http2 && resp.ProtoMajor != 2 {
+				t.Errorf("unexpected protocol: %s (expected HTTP/2)", resp.Proto)
+			}
+			if resp.StatusCode != http.StatusOK {
+				t.Errorf("unexpected status code: %d", resp.StatusCode)
+			}
+
+			b, err := io.ReadAll(resp.Body)
+			if tc.cut {
+				if err == nil {
+					t.Errorf("the client read the cut body without error: %d bytes", len(b))
+				}
+				return
+			}
+			if err != nil {
+				t.Errorf("unexpected error reading the response body: %s", err.Error())
+			}
+			if string(b) != tc.prefix {
+				t.Errorf("unexpected response body: '%s' (expected '%s')", string(b), tc.prefix)
+			}
+		})
+	}
+}
+
+func TestRender_noop_clientGone(t *testing.T) {
+	engine := noopEngine(func() io.Reader {
+		return io.MultiReader(strings.NewReader("hello"), iotest.ErrReader(context.Canceled))
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/noop", http.NoBody)
+	w := httptest.NewRecorder()
+	defer func() {
+		if r := recover(); r != nil {
+			t.Errorf("the response was aborted: %v", r)
+		}
+	}()
+	engine.ServeHTTP(w, req)
+
+	if w.Body.String() != "hello" {
+		t.Errorf("unexpected response body: '%s' (expected 'hello')", w.Body.String())
+	}
+}
+
+func noopEngine(body func() io.Reader) *gin.Engine {
+	p := func(_ context.Context, _ *proxy.Request) (*proxy.Response, error) {
+		return &proxy.Response{Io: body(), IsComplete: true, Metadata: proxy.Metadata{StatusCode: http.StatusOK}}, nil
+	}
+	endpoint := &config.EndpointConfig{
+		Endpoint:       "/noop",
+		Timeout:        time.Second,
+		OutputEncoding: encoding.NOOP,
+	}
+	engine := NewEngine(config.ServiceConfig{}, EngineOptions{Writer: io.Discard})
+	engine.GET("/noop", EndpointHandler(endpoint, p))
+	return engine
 }

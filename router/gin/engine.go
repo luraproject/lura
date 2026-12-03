@@ -89,6 +89,9 @@ func NewEngine(cfg config.ServiceConfig, opt EngineOptions) *gin.Engine {
 		c.Header(server.CompleteResponseHeaderName, server.HeaderIncompleteResponseValue)
 	})
 
+	// first in the chain, so the access log still records the aborted requests
+	engine.Use(abortResponses)
+
 	if !ginOptions.DisableAccessLog {
 		engine.Use(
 			gin.LoggerWithConfig(gin.LoggerConfig{
@@ -114,6 +117,26 @@ func NewEngine(cfg config.ServiceConfig, opt EngineOptions) *gin.Engine {
 	}
 
 	return engine
+}
+
+var errAbortResponse = errors.New("response aborted")
+
+// AbortResponse aborts the response once the handlers return: the HTTP/1 connection is closed
+// without finishing the response and the HTTP/2 stream is reset, so the client can tell that
+// the response is incomplete. It relies on the engines created by NewEngine; elsewhere it only
+// aborts the context.
+func AbortResponse(c *gin.Context) {
+	c.Error(errAbortResponse)
+	c.Abort()
+}
+
+func abortResponses(c *gin.Context) {
+	c.Next()
+	for _, err := range c.Errors {
+		if err.Err == errAbortResponse {
+			panic(http.ErrAbortHandler)
+		}
+	}
 }
 
 func healthEndpoint(health <-chan string) func(*gin.Context) {
