@@ -444,6 +444,57 @@ func Test_parseCurveIDs(t *testing.T) {
 	}
 }
 
+func TestTLSKeyExchange(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		curves []uint16
+		want   tls.CurveID
+	}{
+		{name: "default curves", want: tls.X25519MLKEM768},
+		{name: "explicit classical curves", curves: []uint16{uint16(tls.CurveP256)}, want: tls.CurveP256},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cert, err := tls.LoadX509KeyPair("cert.pem", "key.pem")
+			if err != nil {
+				t.Fatal(err)
+			}
+			serverConf := ParseTLSConfig(&config.TLS{CurvePreferences: tc.curves})
+			serverConf.Certificates = []tls.Certificate{cert}
+
+			ln, err := tls.Listen("tcp", "127.0.0.1:0", serverConf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+
+			go func() {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				// the handshake error, if any, is reported by the client side
+				_ = conn.(*tls.Conn).Handshake()
+			}()
+
+			clientConf := ParseClientTLSConfigWithLogger(&config.ClientTLS{
+				CaCerts:             []string{"cert.pem"},
+				DisableSystemCaPool: true,
+				CurvePreferences:    tc.curves,
+			}, logging.NoOp)
+			conn, err := tls.Dial("tcp", ln.Addr().String(), clientConf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+
+			if have := conn.ConnectionState().CurveID; have != tc.want {
+				t.Errorf("unexpected key exchange. have: %s, want: %s", have, tc.want)
+			}
+		})
+	}
+}
+
 func Test_parseCipherSuites(t *testing.T) {
 	original := []uint16{1, 2, 3}
 	cs := parseCipherSuites(original)
