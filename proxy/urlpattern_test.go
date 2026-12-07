@@ -70,7 +70,11 @@ func TestURLPattern_GeneratePath(t *testing.T) {
 		{name: "traversal then query", pattern: pathPattern, value: "../../internal/metrics?x=", err: ErrDotSegmentParam},
 		{name: "dotdot then query escaped", pattern: pathPattern, value: "..?x=", escape: true, want: "/users/..%3Fx=/profile"},
 		{name: "double encoded dotdot", pattern: pathPattern, value: "%252e%252e", want: "/users/%252e%252e/profile"},
-		{name: "invalid encoding", pattern: pathPattern, value: "%zz", want: "/users/%zz/profile"},
+		{name: "invalid encoding", pattern: pathPattern, value: "%zz", err: ErrInvalidEscapeParam},
+		{name: "invalid encoding escaped", pattern: pathPattern, value: "%zz", escape: true, want: "/users/%25zz/profile"},
+		{name: "truncated encoding", pattern: pathPattern, value: "a%2", err: ErrInvalidEscapeParam},
+		{name: "invalid encoding in the query part of the value", pattern: pathPattern, value: "a?%zz", want: "/users/a?%zz/profile"},
+		{name: "query invalid encoding", pattern: queryPattern, value: "%zz", want: "/search?q=%zz"},
 		{name: "invalid encoding with dotdot", pattern: pathPattern, value: "%zz/..", err: ErrDotSegmentParam},
 
 		// query position: no dot segment check
@@ -119,6 +123,7 @@ func TestURLPattern_GeneratePath_params(t *testing.T) {
 		pattern string
 		params  map[string]string
 		want    string
+		err     error
 	}{
 		{name: "no params", pattern: "/a/{{.Id}}", want: "/a/{{.Id}}"},
 		{name: "no placeholders", pattern: "/a", params: map[string]string{"Id": "1"}, want: "/a"},
@@ -127,14 +132,21 @@ func TestURLPattern_GeneratePath_params(t *testing.T) {
 		{name: "repeated placeholder", pattern: "/a/{{.Id}}/b/{{.Id}}", params: map[string]string{"Id": "1"}, want: "/a/1/b/1"},
 		{name: "several placeholders", pattern: "/a/{{.Supu}}/foo/{{.Foo}}/b?c={{.Tupu}}", params: map[string]string{"Supu": "42", "Foo": "bar", "Tupu": "false"}, want: "/a/42/foo/bar/b?c=false"},
 		{name: "jwt and sequential keys", pattern: "/u/{{.JWT.sub}}/{{.Resp0_nickname}}", params: map[string]string{"JWT.sub": "alice", "Resp0_nickname": "bob"}, want: "/u/alice/bob"},
+		{name: "escape completed by the next param", pattern: "/a/{{.X}}{{.Y}}/b", params: map[string]string{"X": "%2", "Y": "e%2e"}, err: ErrInvalidEscapeParam},
+		{name: "escape completed by the literal", pattern: "/a/{{.X}}e/b", params: map[string]string{"X": ".%2"}, err: ErrInvalidEscapeParam},
+		{name: "adjacent dots", pattern: "/a/{{.X}}{{.Y}}/b", params: map[string]string{"X": ".", "Y": "."}, err: ErrDotSegmentParam},
 		{name: "value with a placeholder is not substituted again", pattern: "/a/{{.Id}}/{{.Other}}", params: map[string]string{"Id": "{{.Other}}", "Other": "x"}, want: "/a/{{.Other}}/x"},
 		{name: "unclosed placeholder", pattern: "/a/{{.Id", params: map[string]string{"Id": "1"}, want: "/a/{{.Id"},
 		{name: "adjacent placeholders", pattern: "/a/{{.Id}}{{.Other}}", params: map[string]string{"Id": "1", "Other": "2"}, want: "/a/12"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := Request{Params: tc.params}
-			if err := NewURLPattern(tc.pattern, URLPatternOptions{}).GeneratePath(&r); err != nil {
-				t.Errorf("unexpected error: %v", err)
+			err := NewURLPattern(tc.pattern, URLPatternOptions{}).GeneratePath(&r)
+			if err != tc.err {
+				t.Errorf("unexpected error. have: %v, want: %v", err, tc.err)
+				return
+			}
+			if err != nil {
 				return
 			}
 			if r.Path != tc.want {
@@ -145,7 +157,7 @@ func TestURLPattern_GeneratePath_params(t *testing.T) {
 }
 
 func TestURLParamError_StatusCode(t *testing.T) {
-	for _, err := range []error{ErrDotSegmentParam, ErrInvalidHostParam} {
+	for _, err := range []error{ErrDotSegmentParam, ErrInvalidHostParam, ErrInvalidEscapeParam} {
 		e, ok := err.(interface{ StatusCode() int })
 		if !ok {
 			t.Errorf("%v does not implement StatusCode", err)

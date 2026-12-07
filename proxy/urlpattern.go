@@ -31,6 +31,9 @@ var (
 	// ErrInvalidHostParam is returned when the url params are escaped and a param substituted in
 	// the host part of a url pattern has characters not allowed in a hostname
 	ErrInvalidHostParam error = URLParamError{msg: "invalid hostname in url param"}
+	// ErrInvalidEscapeParam is returned when the url params are not escaped and a param substituted
+	// in the path part of a url pattern has an invalid percent-encoding, like "%2" or "%zz"
+	ErrInvalidEscapeParam error = URLParamError{msg: "invalid escape in url param"}
 )
 
 // URLPatternOptions defines how the params are substituted in a URLPattern
@@ -211,8 +214,8 @@ func (u *URLPattern) GeneratePath(r *Request) error {
 func (u *URLPattern) substitute(v string, pos paramPosition) (string, error) {
 	switch pos {
 	case positionPath:
-		if hasDotSegment(v, !u.escape) {
-			return "", ErrDotSegmentParam
+		if err := checkPathParam(v, u.escape); err != nil {
+			return "", err
 		}
 		if u.escape {
 			return url.PathEscape(v), nil
@@ -229,29 +232,37 @@ func (u *URLPattern) substitute(v string, pos paramPosition) (string, error) {
 	return v, nil
 }
 
-// hasDotSegment reports whether the value, or its percent-decoded form, has a "." or ".."
-// segment. When the value is not escaped, a '?' or '#' ends the path part of the value.
-func hasDotSegment(v string, cutQuery bool) bool {
+// checkPathParam returns ErrDotSegmentParam when the value, or its percent-decoded form, has a
+// "." or ".." segment. When the value is not escaped, a '?' or '#' ends the path part of the value,
+// and an invalid escape returns ErrInvalidEscapeParam: the next chunk of the pattern could complete
+// it ("%2" + "e%2e" is "%2e%2e"), and url.Parse would reject it later anyway.
+func checkPathParam(v string, escaped bool) error {
 	if !strings.ContainsAny(v, ".%") {
-		return false
+		return nil
 	}
-	if cutQuery {
+	if !escaped {
 		if i := strings.IndexAny(v, "?#"); i >= 0 {
 			v = v[:i]
 		}
 	}
 	if isDotSegment(v) {
-		return true
+		return ErrDotSegmentParam
 	}
 	if !strings.Contains(v, "%") {
-		return false
+		return nil
 	}
 	d, err := url.PathUnescape(v)
 	if err != nil {
-		// the raw value has already been checked
-		return false
+		if escaped {
+			// escaping encodes the '%', so the value can not be completed by the next chunk
+			return nil
+		}
+		return ErrInvalidEscapeParam
 	}
-	return isDotSegment(d)
+	if isDotSegment(d) {
+		return ErrDotSegmentParam
+	}
+	return nil
 }
 
 func isDotSegment(v string) bool {
