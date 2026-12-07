@@ -88,6 +88,13 @@ func TestNewEngine_paramsAreChecked(t *testing.T) {
 	assertResponse("/user/123/public", http.StatusOK, "ok")
 	assertResponse("/user/123%3f/public", http.StatusBadRequest, "error: encoded url params")
 	assertResponse("/user/123%23/public", http.StatusBadRequest, "error: encoded url params")
+	assertResponse("/user/../public", http.StatusBadRequest, "error: dot segment in url params")
+	assertResponse("/user/./public", http.StatusBadRequest, "error: dot segment in url params")
+	assertResponse("/user/%2e%2e/public", http.StatusBadRequest, "error: dot segment in url params")
+	assertResponse("/user/%2E/public", http.StatusBadRequest, "error: dot segment in url params")
+	assertResponse("/user/a..b/public", http.StatusOK, "ok")
+	assertResponse("/user/.../public", http.StatusOK, "ok")
+	assertResponse("/user/v1.2/public", http.StatusOK, "ok")
 }
 
 func TestAbortResponse(t *testing.T) {

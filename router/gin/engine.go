@@ -175,6 +175,12 @@ func paramChecker() gin.HandlerFunc {
 				c.Abort()
 				return
 			}
+			if s == "." || s == ".." {
+				c.Status(http.StatusBadRequest)
+				ErrorResponseWriter(c, errors.New("error: dot segment in url params"))
+				c.Abort()
+				return
+			}
 		}
 	}
 }

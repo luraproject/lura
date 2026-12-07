@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package proxy
+
+import (
+	"net/http"
+	"net/url"
+	"strings"
+
+	"github.com/luraproject/lura/v3/config"
+)
+
+const escapeURLParamsKey = "escape_url_params"
+
+// URLParamError is the error returned when a param can not be substituted in a url pattern.
+// It is a client error: its StatusCode is 400.
+type URLParamError struct {
+	msg string
+}
+
+// Error implements the error interface
+func (e URLParamError) Error() string { return e.msg }
+
+// StatusCode returns the status code to send to the client: 400
+func (URLParamError) StatusCode() int { return http.StatusBadRequest }
+
+var (
+	// ErrDotSegmentParam is returned when a param substituted in the path part of a url pattern
+	// has a "." or ".." segment, also percent-encoded
+	ErrDotSegmentParam error = URLParamError{msg: "dot segment in url param"}
+	// ErrInvalidHostParam is returned when the url params are escaped and a param substituted in
+	// the host part of a url pattern has characters not allowed in a hostname
+	ErrInvalidHostParam error = URLParamError{msg: "invalid hostname in url param"}
+	// ErrInvalidEscapeParam is returned when the url params are not escaped and a param substituted
+	// in the path part of a url pattern has an invalid percent-encoding, like "%2" or "%zz"
+	ErrInvalidEscapeParam error = URLParamError{msg: "invalid escape in url param"}
+)
+
+// URLPatternOptions defines how the params are substituted in a URLPattern
+type URLPatternOptions struct {
+	// EscapeParams escapes every substituted value according to its position in the pattern:
+	// url.PathEscape in the path, url.QueryEscape in the query and fragment, and only hostname
+	// characters (letters, digits, '.', '-' and '_') in the scheme and host. Default: false
+	EscapeParams bool
+	// HostInPattern declares that the first segment of the pattern is the host of the backend, as
+	// in "/{{.Tenant}}.example.com/users", which completes a host like "https:/". Patterns with a
+	// scheme ("ws://{{.Host}}/users") do not need it. Default: false
+	HostInPattern bool
+}
+
+// EscapeURLParams returns the value of the escape_url_params flag in the proxy namespace of the
+// received extra config. Default: false
+func EscapeURLParams(extra config.ExtraConfig) bool {
+	v, ok := extra[Namespace]
+	if !ok {
+		return false
+	}
+	e, ok := v.(map[string]interface{})
+	if !ok {
+		return false
+	}
+	b, ok := e[escapeURLParamsKey].(bool)
+	return ok && b
+}
+
+type paramPosition uint8
+
+const (
+	positionPath paramPosition = iota
+	positionQuery
+	positionHost
+)
+
+type urlPatternChunk struct {
+	// literal is the text to copy, or the raw placeholder when key is not empty
+	literal string
+	key     string
+	pos     paramPosition
+}
+
+// URLPattern is a backend url pattern ("/users/{{.Id}}?q={{.Q}}") parsed once, so the requests
+// only pay for the substitution of their params.
+//
+// Values substituted in the path part are always rejected with ErrDotSegmentParam when they
+// have a "." or ".." segment, also percent-encoded. Values in the query part are not checked.
+// Params not used by the pattern are ignored, and placeholders without a param are kept as they
+// are.
+type URLPattern struct {
+	pattern string
+	chunks  []urlPatternChunk
+	escape  bool
+	size    int
+	// static is true when the pattern has no placeholders
+	static bool
+}
+
+// NewURLPattern parses the received url pattern, as stored in config.Backend.URLPattern
+func NewURLPattern(pattern string, opts URLPatternOptions) *URLPattern {
+	u := &URLPattern{pattern: pattern, escape: opts.EscapeParams}
+
+	// hostStart is where the host starts: the literal before it can not end the host
+	pos := positionPath
+	hostStart := 0
+	if i := strings.Index(pattern, "://"); i > 0 && !strings.ContainsAny(pattern[:i], "/?#") {
+		pos = positionHost
+		hostStart = i + 3
+	} else if opts.HostInPattern && strings.HasPrefix(pattern, "/") {
+		pos = positionHost
+		hostStart = 1
+	}
+
+	rest := pattern
+	offset := 0
+	for {
+		start := strings.Index(rest, "{{.")
+		if start < 0 {
+			break
+		}
+		end := strings.Index(rest[start+3:], "}}")
+		if end < 0 {
+			break
+		}
+		end += start + 3 + 2
+
+		if start > 0 {
+			pos = positionAfter(pos, rest[:start], offset, hostStart)
+			u.chunks = append(u.chunks, urlPatternChunk{literal: rest[:start]})
+			u.size += start
+		}
+		u.chunks = append(u.chunks, urlPatternChunk{
+			literal: rest[start:end],
+			key:     rest[start+3 : end-2],
+			pos:     pos,
+		})
+		offset += end
+		rest = rest[end:]
+	}
+	if rest != "" {
+		u.chunks = append(u.chunks, urlPatternChunk{literal: rest})
+		u.size += len(rest)
+	}
+	u.static = len(u.chunks) == 0 || (len(u.chunks) == 1 && u.chunks[0].key == "")
+	return u
+}
+
+// positionAfter returns the position of the pattern after the received literal, that starts at
+// offset in the pattern
+func positionAfter(pos paramPosition, literal string, offset, hostStart int) paramPosition {
+	if pos == positionQuery {
+		return pos
+	}
+	if strings.ContainsAny(literal, "?#") {
+		return positionQuery
+	}
+	if pos == positionHost {
+		// the "://" of the scheme, or the leading "/" of a host in the pattern, does not end the host
+		from := hostStart - offset
+		if from < 0 {
+			from = 0
+		}
+		if from < len(literal) && strings.Contains(literal[from:], "/") {
+			return positionPath
+		}
+	}
+	return pos
+}
+
+// GeneratePath substitutes the params of the request in the pattern and stores the result in
+// r.Path. It returns a URLParamError, and leaves r.Path untouched, when a param is rejected.
+func (u *URLPattern) GeneratePath(r *Request) error {
+	if u.static || len(r.Params) == 0 {
+		r.Path = u.pattern
+		return nil
+	}
+
+	// values is presized for the usual patterns, with few placeholders
+	var values [8]string
+	vs := values[:0]
+	size := u.size
+	for _, c := range u.chunks {
+		if c.key == "" {
+			continue
+		}
+		v, ok := r.Params[c.key]
+		if !ok {
+			v = c.literal
+			vs = append(vs, v)
+			size += len(v)
+			continue
+		}
+		v, err := u.substitute(v, c.pos)
+		if err != nil {
+			return err
+		}
+		vs = append(vs, v)
+		size += len(v)
+	}
+
+	var sb strings.Builder
+	sb.Grow(size)
+	i := 0
+	for _, c := range u.chunks {
+		if c.key == "" {
+			sb.WriteString(c.literal)
+			continue
+		}
+		sb.WriteString(vs[i])
+		i++
+	}
+	r.Path = sb.String()
+	return nil
+}
+
+func (u *URLPattern) substitute(v string, pos paramPosition) (string, error) {
+	switch pos {
+	case positionPath:
+		if err := checkPathParam(v, u.escape); err != nil {
+			return "", err
+		}
+		if u.escape {
+			return url.PathEscape(v), nil
+		}
+	case positionQuery:
+		if u.escape {
+			return url.QueryEscape(v), nil
+		}
+	case positionHost:
+		if u.escape && !isHostname(v) {
+			return "", ErrInvalidHostParam
+		}
+	}
+	return v, nil
+}
+
+// checkPathParam returns ErrDotSegmentParam when the value, or its percent-decoded form, has a
+// "." or ".." segment. When the value is not escaped, a '?' or '#' ends the path part of the value,
+// and an invalid escape returns ErrInvalidEscapeParam: the next chunk of the pattern could complete
+// it ("%2" + "e%2e" is "%2e%2e"), and url.Parse would reject it later anyway.
+func checkPathParam(v string, escaped bool) error {
+	if !strings.ContainsAny(v, ".%") {
+		return nil
+	}
+	if !escaped {
+		if i := strings.IndexAny(v, "?#"); i >= 0 {
+			v = v[:i]
+		}
+	}
+	if isDotSegment(v) {
+		return ErrDotSegmentParam
+	}
+	if !strings.Contains(v, "%") {
+		return nil
+	}
+	d, err := url.PathUnescape(v)
+	if err != nil {
+		if escaped {
+			// escaping encodes the '%', so the value can not be completed by the next chunk
+			return nil
+		}
+		return ErrInvalidEscapeParam
+	}
+	if isDotSegment(d) {
+		return ErrDotSegmentParam
+	}
+	return nil
+}
+
+func isDotSegment(v string) bool {
+	for {
+		i := strings.IndexByte(v, '/')
+		if i < 0 {
+			return v == "." || v == ".."
+		}
+		if s := v[:i]; s == "." || s == ".." {
+			return true
+		}
+		v = v[i+1:]
+	}
+}
+
+func isHostname(v string) bool {
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || ('0' <= c && c <= '9') ||
+			c == '.' || c == '-' || c == '_' {
+			continue
+		}
+		return false
+	}
+	return v != ""
+}
+
+// GeneratePathWithOptions substitutes the params of the request in the url pattern and stores
+// the result in r.Path. It parses the pattern on every call: build a URLPattern with
+// NewURLPattern when the pattern is reused.
+func (r *Request) GeneratePathWithOptions(urlPattern string, opts URLPatternOptions) error {
+	return NewURLPattern(urlPattern, opts).GeneratePath(r)
+}

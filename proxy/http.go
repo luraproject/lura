@@ -146,13 +146,20 @@ func NewRequestBuilderMiddlewareWithLogger(logger logging.Logger, remote *config
 }
 
 func newRequestBuilderMiddleware(l logging.Logger, remote *config.Backend) Middleware {
+	pattern := NewURLPattern(remote.URLPattern, URLPatternOptions{
+		EscapeParams: EscapeURLParams(remote.ExtraConfig),
+		// a host like "https:/" is completed by the first segment of the pattern
+		HostInPattern: len(remote.Host) == 1 && strings.HasSuffix(remote.Host[0], ":/"),
+	})
 	return func(next ...Proxy) Proxy {
 		if len(next) > 1 {
 			l.Fatal("too many proxies for this %s %s -> %s proxy middleware: newRequestBuilderMiddleware only accepts 1 proxy, got %d", remote.ParentEndpointMethod, remote.ParentEndpoint, remote.URLPattern, len(next))
 			return nil
 		}
 		return func(ctx context.Context, r *Request) (*Response, error) {
-			r.GeneratePath(remote.URLPattern)
+			if err := pattern.GeneratePath(r); err != nil {
+				return nil, err
+			}
 			r.Method = remote.Method
 			return next[0](ctx, r)
 		}
