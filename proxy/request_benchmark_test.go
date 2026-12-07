@@ -95,3 +95,53 @@ func newBenchmarkCloneRequestWithoutBody() *Request {
 		},
 	}
 }
+
+func BenchmarkURLPattern_GeneratePath(b *testing.B) {
+	r := Request{
+		Method: "GET",
+		Params: map[string]string{
+			"Supu": "42",
+			"Tupu": "false",
+			"Foo":  "bar",
+		},
+	}
+
+	for _, escape := range []bool{false, true} {
+		for _, testCase := range []string{
+			"/a",
+			"/a/{{.Supu}}",
+			"/a?b={{.Tupu}}",
+			"/a/{{.Supu}}/foo/{{.Foo}}",
+			"/a/{{.Supu}}/foo/{{.Foo}}/b?c={{.Tupu}}",
+		} {
+			name := testCase
+			if escape {
+				name = "escape" + name
+			}
+			pattern := NewURLPattern(testCase, URLPatternOptions{EscapeParams: escape})
+			b.Run(name, func(b *testing.B) {
+				b.ReportAllocs()
+				for i := 0; i < b.N; i++ {
+					_ = pattern.GeneratePath(&r)
+				}
+			})
+		}
+	}
+}
+
+func BenchmarkURLPattern_GeneratePath_dots(b *testing.B) {
+	pattern := NewURLPattern("/a/{{.Supu}}/foo/{{.Foo}}", URLPatternOptions{})
+	r := Request{
+		Method: "GET",
+		Params: map[string]string{
+			"Supu": "v1.2.3",
+			"Foo":  "user%40example.com",
+		},
+	}
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			_ = pattern.GeneratePath(&r)
+		}
+	})
+}
