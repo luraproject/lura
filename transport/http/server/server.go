@@ -311,7 +311,11 @@ func parseCipherSuites(cipherSuites []uint16) []uint16 {
 
 var (
 	onceTransportConfig sync.Once
-	defaultCurves       = []tls.CurveID{
+	// defaultCurves are the key exchange mechanisms used when curve_preferences
+	// is empty. X25519MLKEM768 is a hybrid post-quantum key exchange (TLS 1.3
+	// only); peers that do not support it fall back to the classical curves.
+	defaultCurves = []tls.CurveID{
+		tls.X25519MLKEM768,
 		tls.CurveP521,
 		tls.CurveP384,
 		tls.CurveP256,
