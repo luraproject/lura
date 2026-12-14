@@ -113,6 +113,7 @@ func BenchmarkURLPattern_GeneratePath(b *testing.B) {
 			"/a?b={{.Tupu}}",
 			"/a/{{.Supu}}/foo/{{.Foo}}",
 			"/a/{{.Supu}}/foo/{{.Foo}}/b?c={{.Tupu}}",
+			"/compare/{{.Supu}}..{{.Foo}}",
 		} {
 			name := testCase
 			if escape {

@@ -92,11 +92,16 @@ type URLPattern struct {
 	size    int
 	// static is true when the pattern has no placeholders
 	static bool
+	// checkPath is true when a path placeholder shares a segment with a literal '.' or '%', so the
+	// path part of the result is checked for dot segments again ("/{{.A}}..{{.B}}")
+	checkPath bool
+	hostStart int
 }
 
 // NewURLPattern parses the received url pattern, as stored in config.Backend.URLPattern
 func NewURLPattern(pattern string, opts URLPatternOptions) *URLPattern {
 	u := &URLPattern{pattern: pattern, escape: opts.EscapeParams}
+	defer u.setCheckPath()
 
 	// hostStart is where the host starts: the literal before it can not end the host
 	pos := positionPath
@@ -108,6 +113,7 @@ func NewURLPattern(pattern string, opts URLPatternOptions) *URLPattern {
 		pos = positionHost
 		hostStart = 1
 	}
+	u.hostStart = hostStart
 
 	rest := pattern
 	offset := 0
@@ -141,6 +147,55 @@ func NewURLPattern(pattern string, opts URLPatternOptions) *URLPattern {
 	}
 	u.static = len(u.chunks) == 0 || (len(u.chunks) == 1 && u.chunks[0].key == "")
 	return u
+}
+
+// setCheckPath enables the check of the path part of the result when a path placeholder is next to
+// a literal with a '.' or a '%' in the same segment
+func (u *URLPattern) setCheckPath() {
+	for i, c := range u.chunks {
+		if c.key == "" || c.pos != positionPath {
+			continue
+		}
+		if i > 0 && u.chunks[i-1].key == "" {
+			l := u.chunks[i-1].literal
+			if j := strings.LastIndexByte(l, '/'); j >= 0 {
+				l = l[j+1:]
+			}
+			if strings.ContainsAny(l, ".%") {
+				u.checkPath = true
+				return
+			}
+		}
+		if i+1 < len(u.chunks) && u.chunks[i+1].key == "" {
+			l := u.chunks[i+1].literal
+			if j := strings.IndexAny(l, "/?#"); j >= 0 {
+				l = l[:j]
+			}
+			if strings.ContainsAny(l, ".%") {
+				u.checkPath = true
+				return
+			}
+		}
+	}
+}
+
+// pathPart returns the path part of the generated url: after the host, when the pattern has one,
+// and before the query string
+func (u *URLPattern) pathPart(p string) string {
+	if u.hostStart > 0 {
+		if u.hostStart > len(p) {
+			return ""
+		}
+		i := strings.IndexByte(p[u.hostStart:], '/')
+		if i < 0 {
+			return ""
+		}
+		p = p[u.hostStart+i:]
+	}
+	if i := strings.IndexAny(p, "?#"); i >= 0 {
+		p = p[:i]
+	}
+	return p
 }
 
 // positionAfter returns the position of the pattern after the received literal, that starts at
@@ -207,7 +262,20 @@ func (u *URLPattern) GeneratePath(r *Request) error {
 		sb.WriteString(vs[i])
 		i++
 	}
-	r.Path = sb.String()
+	result := sb.String()
+	if u.checkPath {
+		p := u.pathPart(result)
+		if isDotSegment(p) {
+			return ErrDotSegmentParam
+		}
+		if strings.Contains(p, "%") {
+			// an invalid escape of the literals is left to url.Parse, as with any other pattern
+			if d, err := url.PathUnescape(p); err == nil && isDotSegment(d) {
+				return ErrDotSegmentParam
+			}
+		}
+	}
+	r.Path = result
 	return nil
 }
 
@@ -265,17 +333,26 @@ func checkPathParam(v string, escaped bool) error {
 	return nil
 }
 
+// isDotSegment reports whether any segment of v is "." or "..", ignoring its path parameters:
+// servers like Tomcat drop them before removing dot segments, so "..;x=1" is read as ".."
 func isDotSegment(v string) bool {
 	for {
 		i := strings.IndexByte(v, '/')
 		if i < 0 {
-			return v == "." || v == ".."
+			return isDot(v)
 		}
-		if s := v[:i]; s == "." || s == ".." {
+		if isDot(v[:i]) {
 			return true
 		}
 		v = v[i+1:]
 	}
+}
+
+func isDot(s string) bool {
+	if i := strings.IndexByte(s, ';'); i >= 0 {
+		s = s[:i]
+	}
+	return s == "." || s == ".."
 }
 
 func isHostname(v string) bool {

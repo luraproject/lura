@@ -76,6 +76,14 @@ func TestURLPattern_GeneratePath(t *testing.T) {
 		{name: "invalid encoding in the query part of the value", pattern: pathPattern, value: "a?%zz", want: "/users/a?%zz/profile"},
 		{name: "query invalid encoding", pattern: queryPattern, value: "%zz", want: "/search?q=%zz"},
 		{name: "invalid encoding with dotdot", pattern: pathPattern, value: "%zz/..", err: ErrDotSegmentParam},
+		{name: "dotdot with path param", pattern: pathPattern, value: "..;", err: ErrDotSegmentParam},
+		{name: "dotdot with path param escaped", pattern: pathPattern, value: "..;", escape: true, err: ErrDotSegmentParam},
+		{name: "dot with path param", pattern: pathPattern, value: ".;", err: ErrDotSegmentParam},
+		{name: "dotdot with path param value", pattern: pathPattern, value: "..;x=1", err: ErrDotSegmentParam},
+		{name: "traversal with path params", pattern: pathPattern, value: "a/..;/..;/admin", err: ErrDotSegmentParam},
+		{name: "encoded dotdot with encoded path param", pattern: pathPattern, value: "%2e%2e%3b", err: ErrDotSegmentParam},
+		{name: "path param after dots in the segment", pattern: pathPattern, value: "...;", want: "/users/...;/profile"},
+		{name: "path param before dotdot", pattern: pathPattern, value: ";..", want: "/users/;../profile"},
 
 		// query position: no dot segment check
 		{name: "query dotdot", pattern: queryPattern, value: "..", want: "/search?q=.."},
@@ -122,6 +130,7 @@ func TestURLPattern_GeneratePath_params(t *testing.T) {
 		name    string
 		pattern string
 		params  map[string]string
+		escape  bool
 		want    string
 		err     error
 	}{
@@ -135,13 +144,25 @@ func TestURLPattern_GeneratePath_params(t *testing.T) {
 		{name: "escape completed by the next param", pattern: "/a/{{.X}}{{.Y}}/b", params: map[string]string{"X": "%2", "Y": "e%2e"}, err: ErrInvalidEscapeParam},
 		{name: "escape completed by the literal", pattern: "/a/{{.X}}e/b", params: map[string]string{"X": ".%2"}, err: ErrInvalidEscapeParam},
 		{name: "adjacent dots", pattern: "/a/{{.X}}{{.Y}}/b", params: map[string]string{"X": ".", "Y": "."}, err: ErrDotSegmentParam},
+		{name: "literal dots between params", pattern: "/compare/{{.A}}..{{.B}}", params: map[string]string{"A": "x/", "B": "/admin"}, err: ErrDotSegmentParam},
+		{name: "literal dots between params escaped", pattern: "/compare/{{.A}}..{{.B}}", params: map[string]string{"A": "x/", "B": "/admin"}, escape: true, err: ErrDotSegmentParam},
+		{name: "literal dots between empty params", pattern: "/compare/{{.A}}..{{.B}}", params: map[string]string{"A": "", "B": ""}, err: ErrDotSegmentParam},
+		{name: "literal dots between empty params escaped", pattern: "/compare/{{.A}}..{{.B}}", params: map[string]string{"A": "", "B": ""}, escape: true, err: ErrDotSegmentParam},
+		{name: "literal dots between params ok", pattern: "/compare/{{.A}}..{{.B}}", params: map[string]string{"A": "v1", "B": "v2"}, want: "/compare/v1..v2"},
+		{name: "literal dot after a param", pattern: "/files/{{.A}}./b", params: map[string]string{"A": "x/"}, err: ErrDotSegmentParam},
+		{name: "literal encoded dot after a param", pattern: "/files/{{.A}}%2e/b", params: map[string]string{"A": "."}, err: ErrDotSegmentParam},
+		{name: "literal dot before a param", pattern: "/files/.{{.A}}", params: map[string]string{"A": ";x"}, err: ErrDotSegmentParam},
+		{name: "literal extension", pattern: "/files/{{.A}}.json", params: map[string]string{"A": "report"}, want: "/files/report.json"},
+		{name: "literal dots in the query", pattern: "/files/{{.A}}?v={{.B}}..", params: map[string]string{"A": "x", "B": "."}, want: "/files/x?v=..."},
+		{name: "literal dots with host", pattern: "http://{{.H}}.example.com/files/{{.A}}..", params: map[string]string{"H": "api", "A": ""}, err: ErrDotSegmentParam},
+		{name: "literal dots with host ok", pattern: "http://{{.H}}.example.com/files/{{.A}}..", params: map[string]string{"H": "api", "A": "v"}, want: "http://api.example.com/files/v.."},
 		{name: "value with a placeholder is not substituted again", pattern: "/a/{{.Id}}/{{.Other}}", params: map[string]string{"Id": "{{.Other}}", "Other": "x"}, want: "/a/{{.Other}}/x"},
 		{name: "unclosed placeholder", pattern: "/a/{{.Id", params: map[string]string{"Id": "1"}, want: "/a/{{.Id"},
 		{name: "adjacent placeholders", pattern: "/a/{{.Id}}{{.Other}}", params: map[string]string{"Id": "1", "Other": "2"}, want: "/a/12"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := Request{Params: tc.params}
-			err := NewURLPattern(tc.pattern, URLPatternOptions{}).GeneratePath(&r)
+			err := NewURLPattern(tc.pattern, URLPatternOptions{EscapeParams: tc.escape}).GeneratePath(&r)
 			if err != tc.err {
 				t.Errorf("unexpected error. have: %v, want: %v", err, tc.err)
 				return
