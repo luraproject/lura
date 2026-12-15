@@ -96,19 +96,23 @@ func NewGraphQLMiddleware(logger logging.Logger, remote *config.Backend) Middlew
 
 				req.Body = io.NopCloser(bytes.NewReader([]byte{}))
 				req.Method = string(opt.Method)
-				req.Headers["Content-Length"] = []string{"0"}
+				// the headers and query strings maps can be shared with the
+				// other backends of a parallel endpoint, so we work on our own
+				// copies instead of writing into the shared maps:
+				headers := CloneRequestHeaders(req.Headers)
+				headers["Content-Length"] = []string{"0"}
 				// even when there is no content, we just set the content-type
 				// header to be safe if the server side checks it:
-				req.Headers["Content-Type"] = []string{"application/json"}
-				if req.Query != nil {
-					for k, vs := range q {
-						for _, v := range vs {
-							req.Query.Add(k, v)
-						}
+				headers["Content-Type"] = []string{"application/json"}
+				req.Headers = headers
+
+				query := CloneRequestQuery(req.Query)
+				for k, vs := range q {
+					for _, v := range vs {
+						query.Add(k, v)
 					}
-				} else {
-					req.Query = q
 				}
+				req.Query = query
 
 				return next[0](ctx, req)
 			}
@@ -122,8 +126,13 @@ func NewGraphQLMiddleware(logger logging.Logger, remote *config.Backend) Middlew
 
 			req.Body = io.NopCloser(bytes.NewReader(b))
 			req.Method = string(opt.Method)
-			req.Headers["Content-Length"] = []string{strconv.Itoa(len(b))}
-			req.Headers["Content-Type"] = []string{"application/json"}
+			// the headers map can be shared with the other backends of a
+			// parallel endpoint, so we work on our own copy instead of writing
+			// into the shared map:
+			headers := CloneRequestHeaders(req.Headers)
+			headers["Content-Length"] = []string{strconv.Itoa(len(b))}
+			headers["Content-Type"] = []string{"application/json"}
+			req.Headers = headers
 
 			return next[0](ctx, req)
 		}
