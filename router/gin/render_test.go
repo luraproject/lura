@@ -617,8 +617,9 @@ func TestRender_noop_clientGone(t *testing.T) {
 	}()
 	engine.ServeHTTP(w, req)
 
-	if w.Body.String() != "hello" {
-		t.Errorf("unexpected response body: '%s' (expected 'hello')", w.Body.String())
+	// the client is gone before the proxy returns, so the body is never written
+	if w.Body.String() != "" {
+		t.Errorf("unexpected response body: '%s' (expected none)", w.Body.String())
 	}
 }
 

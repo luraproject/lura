@@ -11,6 +11,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/luraproject/lura/v3/config"
+	"github.com/luraproject/lura/v3/logging"
 )
 
 func TestNewEngine_contextIsPropagated(t *testing.T) {
@@ -95,6 +96,22 @@ func TestNewEngine_paramsAreChecked(t *testing.T) {
 	assertResponse("/user/a..b/public", http.StatusOK, "ok")
 	assertResponse("/user/.../public", http.StatusOK, "ok")
 	assertResponse("/user/v1.2/public", http.StatusOK, "ok")
+}
+
+func TestNewEngine_clientDisconnectLogLevel(t *testing.T) {
+	defer func() { clientDisconnectLogLevel = "" }()
+
+	NewEngine(config.ServiceConfig{
+		ExtraConfig: config.ExtraConfig{
+			Namespace: map[string]interface{}{
+				"client_disconnect_log_level": "debug",
+			},
+		},
+	}, EngineOptions{Logger: logging.NoOp})
+
+	if clientDisconnectLogLevel != "debug" {
+		t.Errorf("unexpected client disconnect log level: %q", clientDisconnectLogLevel)
+	}
 }
 
 func TestAbortResponse(t *testing.T) {
