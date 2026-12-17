@@ -20,7 +20,10 @@ type Request struct {
 	Headers map[string][]string
 }
 
-// GeneratePath takes a pattern and updates the path of the request
+// GeneratePath takes a pattern and updates the path of the request.
+//
+// Deprecated: GeneratePath substitutes the params without any check or escaping. Use
+// NewURLPattern or GeneratePathWithOptions instead.
 func (r *Request) GeneratePath(URLPattern string) {
 	if len(r.Params) == 0 {
 		r.Path = URLPattern

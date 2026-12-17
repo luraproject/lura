@@ -172,6 +172,8 @@ func testKrakenD(t *testing.T, runRouter func(logging.Logger, *config.ServiceCon
 		expBody       string
 		expHeaders    map[string]string
 		expStatusCode int
+		// expStatusCodes, when set, replaces expStatusCode with a list of accepted codes
+		expStatusCodes []int
 	}{
 		{
 			name:       "static",
@@ -322,6 +324,30 @@ func testKrakenD(t *testing.T, runRouter func(logging.Logger, *config.ServiceCon
 			expBody:    `{"random":42}`,
 		},
 		{
+			name:       "sequential dot segment param",
+			url:        "/sequential/dotsegment/eve",
+			expHeaders: incompleteHeader,
+			expBody:    `{"first":{"nickname":"../../internal"}}`,
+		},
+		{
+			name:       "sequential param",
+			url:        "/sequential/dotsegment/bob",
+			expHeaders: defaultHeaders,
+			expBody:    `{"first":{"nickname":"bob"},"second":{"path":"/users/bob/profile","random":42}}`,
+		},
+		{
+			name: "encoded dot segment router param",
+			url:  "/dotsegment/%2e%2e",
+			// gorilla and negroni clean the path and redirect to /, so the backend is never reached
+			expStatusCodes: []int{http.StatusBadRequest, http.StatusNotFound},
+		},
+		{
+			name:       "dot segment router param control",
+			url:        "/dotsegment/a..b",
+			expHeaders: defaultHeaders,
+			expBody:    `{"path":"/a/a..b","random":42}`,
+		},
+		{
 			name:       "redirect",
 			url:        "/redirect",
 			expHeaders: defaultHeaders,
@@ -429,7 +455,15 @@ func testKrakenD(t *testing.T, runRouter func(logging.Logger, *config.ServiceCon
 			if tc.expStatusCode != 0 {
 				expectedStatusCode = tc.expStatusCode
 			}
-			if resp.StatusCode != expectedStatusCode {
+			if len(tc.expStatusCodes) > 0 {
+				accepted := false
+				for _, sc := range tc.expStatusCodes {
+					accepted = accepted || resp.StatusCode == sc
+				}
+				if !accepted {
+					t.Errorf("%s: unexpected status code. have: %d, want one of: %v", resp.Request.URL.Path, resp.StatusCode, tc.expStatusCodes)
+				}
+			} else if resp.StatusCode != expectedStatusCode {
 				t.Errorf("%s: unexpected status code. have: %d, want: %d", resp.Request.URL.Path, resp.StatusCode, expectedStatusCode)
 			}
 
@@ -579,6 +613,17 @@ func setupBackend(t *testing.T) (*config.ServiceConfig, error) {
 		})
 	}))
 	data["b12"] = b12.URL
+
+	// sequential provider with a client controlled field
+	b13 := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		nickname := "bob"
+		if r.URL.Path == "/provider/eve" {
+			nickname = "../../internal"
+		}
+		rw.Header().Add("Content-Type", "application/json")
+		json.NewEncoder(rw).Encode(map[string]interface{}{"nickname": nickname})
+	}))
+	data["b13"] = b13.URL
 
 	c, err := loadConfig(data)
 	if err != nil {

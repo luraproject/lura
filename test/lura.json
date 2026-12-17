@@ -295,6 +295,35 @@
           ]
         },
         {
+          "endpoint": "/sequential/dotsegment/{param}",
+          "extra_config": {
+            "proxy": {
+              "sequential": true
+            }
+          },
+          "backend": [
+            {
+              "url_pattern": "/provider/{param}",
+              "host": [ "{{.b13}}" ],
+              "group": "first"
+            },
+            {
+              "url_pattern": "/users/{resp0_first.nickname}/profile",
+              "host": [ "{{.b7}}" ],
+              "group": "second"
+            }
+          ]
+        },
+        {
+          "endpoint": "/dotsegment/{param}",
+          "backend": [
+            {
+              "url_pattern": "/a/{param}",
+              "host": [ "{{.b7}}" ]
+            }
+          ]
+        },
+        {
           "endpoint": "/multipost/sequential/{param}",
           "method":"POST",
           "extra_config": {
