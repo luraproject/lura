@@ -211,6 +211,15 @@ func ParseTLSConfigWithLogger(cfg *config.TLS, logger logging.Logger) *tls.Confi
 
 	certPool := loadCertPool(cfg.DisableSystemCaPool, cfg.CaCerts, logger)
 
+	if cfg.DisableKeysAsClientCA {
+		tlsConfig.ClientCAs = certPool
+		tlsConfig.ClientAuth = tls.RequireAndVerifyClientCert
+		return tlsConfig
+	}
+
+	if len(cfg.Keys) > 0 {
+		logger.Warning(fmt.Sprintf("%s The certificates in tls.keys are trusted to issue client certificates. Set tls.disable_keys_as_client_ca to trust only ca_certs and the system pool", loggerPrefix))
+	}
 	for _, cert := range cfg.Keys {
 		caCert, err := os.ReadFile(cert.PublicKey)
 		if err != nil {

@@ -322,6 +322,10 @@ type TLS struct {
 	EnableMTLS               bool         `mapstructure:"enable_mtls" json:"enable_mtls"`
 	DisableSystemCaPool      bool         `mapstructure:"disable_system_ca_pool" json:"disable_system_ca_pool"`
 	Keys                     []TLSKeyPair `mapstructure:"keys" json:"keys"`
+	// DisableKeysAsClientCA stops trusting the certificates in Keys as CAs for client
+	// certificates when mTLS is enabled, so only CaCerts and the system pool (unless
+	// disabled) are trusted. Defaults to false, which keeps them trusted.
+	DisableKeysAsClientCA bool `mapstructure:"disable_keys_as_client_ca" json:"disable_keys_as_client_ca"`
 }
 
 // ClientTLS defines the configuration params for an HTTP Client

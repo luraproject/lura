@@ -4,16 +4,23 @@ package server
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	crand "crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"html"
 	"log"
+	"math/big"
 	"math/rand"
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -709,4 +716,110 @@ func overrideHostTransport(client *http.Client) {
 		return myDialer.DialContext(ctx, network, overrideAddress)
 	}
 	client.Transport = t
+}
+
+func TestParseTLSConfig_disableKeysAsClientCA(t *testing.T) {
+	dir := t.TempDir()
+	clientEKU := []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
+
+	// the CA listed in ca_certs to issue client certificates
+	clientCA := newTestCert(t, "client-ca", true, nil, nil)
+	// the chain that issued the server certificate, deployed as a fullchain in tls.keys
+	serverRoot := newTestCert(t, "server-root", true, nil, nil)
+	serverInt := newTestCert(t, "server-intermediate", true, nil, serverRoot)
+	serverLeaf := newTestCert(t, "localhost", false, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, serverInt)
+
+	fromClientCA := newTestCert(t, "client-from-ca-certs", false, clientEKU, clientCA)
+	fromServerInt := newTestCert(t, "client-from-server-intermediate", false, clientEKU, serverInt)
+
+	caCerts := writeTestFile(t, dir, "client-ca.pem", clientCA.pem)
+	fullchain := writeTestFile(t, dir, "fullchain.pem", append(serverLeaf.pem, serverInt.pem...))
+
+	for _, tc := range []struct {
+		name                  string
+		disableKeysAsClientCA bool
+		disableSystemCaPool   bool
+		client                *testCert
+		accepted              bool
+	}{
+		{"default: client from ca_certs", false, true, fromClientCA, true},
+		{"default: client from the tls.keys chain", false, true, fromServerInt, true},
+		{"disabled: client from ca_certs", true, true, fromClientCA, true},
+		{"disabled: client from the tls.keys chain", true, true, fromServerInt, false},
+		{"disabled, system pool: client from ca_certs", true, false, fromClientCA, true},
+		{"disabled, system pool: client from the tls.keys chain", true, false, fromServerInt, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tlsConfig := ParseTLSConfig(&config.TLS{
+				EnableMTLS:            true,
+				DisableSystemCaPool:   tc.disableSystemCaPool,
+				DisableKeysAsClientCA: tc.disableKeysAsClientCA,
+				CaCerts:               []string{caCerts},
+				Keys:                  []config.TLSKeyPair{{PublicKey: fullchain, PrivateKey: "unused"}},
+			})
+			if tlsConfig == nil || tlsConfig.ClientCAs == nil {
+				t.Fatal("mTLS enabled without a client CA pool")
+			}
+			if tlsConfig.ClientAuth != tls.RequireAndVerifyClientCert {
+				t.Errorf("unexpected client auth: have %v, want %v", tlsConfig.ClientAuth, tls.RequireAndVerifyClientCert)
+			}
+			_, err := tc.client.cert.Verify(x509.VerifyOptions{Roots: tlsConfig.ClientCAs, KeyUsages: clientEKU})
+			if accepted := err == nil; accepted != tc.accepted {
+				t.Errorf("client certificate accepted: have %v, want %v (verify error: %v)", accepted, tc.accepted, err)
+			}
+		})
+	}
+}
+
+type testCert struct {
+	cert *x509.Certificate
+	key  *ecdsa.PrivateKey
+	pem  []byte
+}
+
+func newTestCert(t *testing.T, cn string, isCA bool, eku []x509.ExtKeyUsage, parent *testCert) *testCert {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), crand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serial, err := crand.Int(crand.Reader, big.NewInt(1<<62))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tpl := &x509.Certificate{
+		SerialNumber:          serial,
+		Subject:               pkix.Name{CommonName: cn},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  isCA,
+		BasicConstraintsValid: true,
+		ExtKeyUsage:           eku,
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+	}
+	if isCA {
+		tpl.KeyUsage |= x509.KeyUsageCertSign
+	}
+	signer, signerKey := tpl, key
+	if parent != nil {
+		signer, signerKey = parent.cert, parent.key
+	}
+	der, err := x509.CreateCertificate(crand.Reader, tpl, signer, &key.PublicKey, signerKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &testCert{cert: cert, key: key, pem: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})}
+}
+
+func writeTestFile(t *testing.T, dir, name string, data []byte) string {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	if err := os.WriteFile(p, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
 }

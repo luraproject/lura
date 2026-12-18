@@ -18,7 +18,8 @@ func TestNewParser_ok(t *testing.T) {
     "max_header_bytes": 10000,
     "tls": {
 		"public_key":  "cert.pem",
-		"private_key": "key.pem"
+		"private_key": "key.pem",
+		"disable_keys_as_client_ca": true
 	},
 	"async_agent": [
 		{
@@ -132,6 +133,9 @@ func TestNewParser_ok(t *testing.T) {
 	} else {
 		if serviceConfig.TLS.PublicKey != "cert.pem" {
 			t.Error("Unexpected TLS Public key")
+		}
+		if !serviceConfig.TLS.DisableKeysAsClientCA {
+			t.Error("Unexpected TLS disable_keys_as_client_ca: have false, want true")
 		}
 		if serviceConfig.TLS.PrivateKey != "key.pem" {
 			t.Error("Unexpected TLS Private key")
