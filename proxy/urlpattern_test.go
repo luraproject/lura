@@ -104,6 +104,11 @@ func TestURLPattern_GeneratePath(t *testing.T) {
 		{name: "host port escaped", pattern: hostPattern, value: "evil.com:80", escape: true, err: ErrInvalidHostParam},
 		{name: "host empty escaped", pattern: hostPattern, value: "", escape: true, err: ErrInvalidHostParam},
 		{name: "host dotdot", pattern: hostPattern, value: "..", err: ErrDotSegmentParam},
+		{name: "host with a traversal", pattern: "http://{{.Id}}/users", value: "x/../admin", err: ErrDotSegmentParam},
+		{name: "host with an encoded traversal", pattern: "http://{{.Id}}/users", value: "x/%2e%2e/admin", err: ErrDotSegmentParam},
+		{name: "host with a traversal escaped", pattern: "http://{{.Id}}/users", value: "x/../admin", escape: true, err: ErrInvalidHostParam},
+		{name: "host with a path", pattern: "http://{{.Id}}/users", value: "x/admin", want: "http://x/admin/users"},
+		{name: "host with a traversal in the query", pattern: "http://{{.Id}}/users", value: "x?/../admin", want: "http://x?/../admin/users"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := Request{Path: "untouched", Params: map[string]string{"Id": tc.value}}
@@ -155,6 +160,9 @@ func TestURLPattern_GeneratePath_params(t *testing.T) {
 		{name: "literal extension", pattern: "/files/{{.A}}.json", params: map[string]string{"A": "report"}, want: "/files/report.json"},
 		{name: "literal dots in the query", pattern: "/files/{{.A}}?v={{.B}}..", params: map[string]string{"A": "x", "B": "."}, want: "/files/x?v=..."},
 		{name: "literal dots with host", pattern: "http://{{.H}}.example.com/files/{{.A}}..", params: map[string]string{"H": "api", "A": ""}, err: ErrDotSegmentParam},
+		{name: "literal dot between host params", pattern: "http://{{.A}}.{{.B}}/x", params: map[string]string{"A": "x/", "B": ""}, err: ErrDotSegmentParam},
+		{name: "literal dot between host params escaped", pattern: "http://{{.A}}.{{.B}}/x", params: map[string]string{"A": "x/", "B": ""}, escape: true, err: ErrInvalidHostParam},
+		{name: "literal dot between host params ok", pattern: "http://{{.A}}.{{.B}}/x", params: map[string]string{"A": "api", "B": "example"}, want: "http://api.example/x"},
 		{name: "literal dots with host ok", pattern: "http://{{.H}}.example.com/files/{{.A}}..", params: map[string]string{"H": "api", "A": "v"}, want: "http://api.example.com/files/v.."},
 		{name: "value with a placeholder is not substituted again", pattern: "/a/{{.Id}}/{{.Other}}", params: map[string]string{"Id": "{{.Other}}", "Other": "x"}, want: "/a/{{.Other}}/x"},
 		{name: "unclosed placeholder", pattern: "/a/{{.Id", params: map[string]string{"Id": "1"}, want: "/a/{{.Id"},
@@ -212,6 +220,65 @@ func TestEscapeURLParams(t *testing.T) {
 	}
 }
 
+func TestURLPattern_GeneratePath_backslash(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		pattern   string
+		value     string
+		escape    bool
+		backslash bool
+		want      string
+		err       error
+	}{
+		{name: "dotdot", pattern: "/a/{{.X}}/b", value: `..\admin`, want: `/a/..\admin/b`},
+		{name: "dotdot rejected", pattern: "/a/{{.X}}/b", value: `..\admin`, backslash: true, err: ErrDotSegmentParam},
+		{name: "dotdot rejected escaped", pattern: "/a/{{.X}}/b", value: `..\admin`, backslash: true, escape: true, err: ErrDotSegmentParam},
+		{name: "dotdot escaped", pattern: "/a/{{.X}}/b", value: `..\admin`, escape: true, want: "/a/..%5Cadmin/b"},
+		{name: "trailing dotdot rejected", pattern: "/a/{{.X}}/b", value: `x\..`, backslash: true, err: ErrDotSegmentParam},
+		{name: "dot rejected", pattern: "/a/{{.X}}/b", value: `.\x`, backslash: true, err: ErrDotSegmentParam},
+		{name: "encoded dotdot rejected", pattern: "/a/{{.X}}/b", value: "..%5Cadmin", backslash: true, err: ErrDotSegmentParam},
+		{name: "encoded dotdot lower rejected", pattern: "/a/{{.X}}/b", value: "%2e%2e%5cadmin", backslash: true, err: ErrDotSegmentParam},
+		{name: "encoded dotdot", pattern: "/a/{{.X}}/b", value: "..%5Cadmin", want: "/a/..%5Cadmin/b"},
+		{name: "dotdot with path param rejected", pattern: "/a/{{.X}}/b", value: `..;\admin`, backslash: true, err: ErrDotSegmentParam},
+		{name: "literal dots rejected", pattern: "/a/{{.X}}..{{.Y}}", value: `\`, backslash: true, err: ErrDotSegmentParam},
+		{name: "backslash without dots", pattern: "/a/{{.X}}/b", value: `x\y`, backslash: true, want: `/a/x\y/b`},
+		{name: "dots inside a segment", pattern: "/a/{{.X}}/b", value: `x..\...`, backslash: true, want: `/a/x..\.../b`},
+		{name: "query", pattern: "/a?q={{.X}}", value: `..\admin`, backslash: true, want: `/a?q=..\admin`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := Request{Params: map[string]string{"X": tc.value, "Y": tc.value}}
+			err := NewURLPattern(tc.pattern, URLPatternOptions{EscapeParams: tc.escape, BackslashSeparator: tc.backslash}).GeneratePath(&r)
+			if err != tc.err {
+				t.Errorf("unexpected error. have: %v, want: %v", err, tc.err)
+				return
+			}
+			if err == nil && r.Path != tc.want {
+				t.Errorf("unexpected path. have: %s, want: %s", r.Path, tc.want)
+			}
+		})
+	}
+}
+
+func TestRejectBackslashDotSegments(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		extra config.ExtraConfig
+		want  bool
+	}{
+		{name: "nil", want: false},
+		{name: "wrong key type", extra: config.ExtraConfig{Namespace: map[string]interface{}{rejectBackslashDotSegmentsKey: "true"}}, want: false},
+		{name: "false", extra: config.ExtraConfig{Namespace: map[string]interface{}{rejectBackslashDotSegmentsKey: false}}, want: false},
+		{name: "true", extra: config.ExtraConfig{Namespace: map[string]interface{}{rejectBackslashDotSegmentsKey: true}}, want: true},
+		{name: "other flag", extra: config.ExtraConfig{Namespace: map[string]interface{}{escapeURLParamsKey: true}}, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if have := RejectBackslashDotSegments(tc.extra); have != tc.want {
+				t.Errorf("have: %v, want: %v", have, tc.want)
+			}
+		})
+	}
+}
+
 func TestNewRequestBuilderMiddleware_urlParams(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -230,6 +297,13 @@ func TestNewRequestBuilderMiddleware_urlParams(t *testing.T) {
 			value:  "a?evil=1",
 			want:   "/users/a%3Fevil=1/profile",
 			called: true,
+		},
+		{name: "backslash dotdot", value: `..\admin`, want: `/users/..\admin/profile`, called: true},
+		{
+			name:  "backslash dotdot rejected",
+			extra: config.ExtraConfig{Namespace: map[string]interface{}{rejectBackslashDotSegmentsKey: true}},
+			value: `..\admin`,
+			err:   ErrDotSegmentParam,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -272,6 +346,7 @@ func TestURLPattern_GeneratePath_hostInPattern(t *testing.T) {
 		{name: "host injection", value: "evil.com/x?", host: true, want: "/evil.com/x?.example.com:8080/users/evil.com/x??q=evil.com/x?"},
 		{name: "host injection escaped", value: "evil.com/x?", host: true, escape: true, err: ErrInvalidHostParam},
 		{name: "host dotdot", value: "..", host: true, err: ErrDotSegmentParam},
+		{name: "host with a traversal", value: "x/../admin", host: true, err: ErrDotSegmentParam},
 		// without the option the first segment is a path segment
 		{name: "path injection escaped", value: "evil.com/x?", escape: true, want: "/evil.com%2Fx%3F.example.com:8080/users/evil.com%2Fx%3F?q=evil.com%2Fx%3F"},
 	} {

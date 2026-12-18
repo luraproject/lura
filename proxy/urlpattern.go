@@ -10,7 +10,10 @@ import (
 	"github.com/luraproject/lura/v3/config"
 )
 
-const escapeURLParamsKey = "escape_url_params"
+const (
+	escapeURLParamsKey            = "escape_url_params"
+	rejectBackslashDotSegmentsKey = "reject_backslash_dot_segments"
+)
 
 // URLParamError is the error returned when a param can not be substituted in a url pattern.
 // It is a client error: its StatusCode is 400.
@@ -46,11 +49,25 @@ type URLPatternOptions struct {
 	// in "/{{.Tenant}}.example.com/users", which completes a host like "https:/". Patterns with a
 	// scheme ("ws://{{.Host}}/users") do not need it. Default: false
 	HostInPattern bool
+	// BackslashSeparator also splits the path segments of the substituted values at '\' (and its
+	// percent-encoded form) when looking for dot segments, as IIS and ASP.NET do: "..\admin" is
+	// rejected with ErrDotSegmentParam. Default: false
+	BackslashSeparator bool
 }
 
 // EscapeURLParams returns the value of the escape_url_params flag in the proxy namespace of the
 // received extra config. Default: false
 func EscapeURLParams(extra config.ExtraConfig) bool {
+	return proxyFlag(extra, escapeURLParamsKey)
+}
+
+// RejectBackslashDotSegments returns the value of the reject_backslash_dot_segments flag in the
+// proxy namespace of the received extra config. Default: false
+func RejectBackslashDotSegments(extra config.ExtraConfig) bool {
+	return proxyFlag(extra, rejectBackslashDotSegmentsKey)
+}
+
+func proxyFlag(extra config.ExtraConfig, key string) bool {
 	v, ok := extra[Namespace]
 	if !ok {
 		return false
@@ -59,7 +76,7 @@ func EscapeURLParams(extra config.ExtraConfig) bool {
 	if !ok {
 		return false
 	}
-	b, ok := e[escapeURLParamsKey].(bool)
+	b, ok := e[key].(bool)
 	return ok && b
 }
 
@@ -92,15 +109,21 @@ type URLPattern struct {
 	size    int
 	// static is true when the pattern has no placeholders
 	static bool
-	// checkPath is true when a path placeholder shares a segment with a literal '.' or '%', so the
-	// path part of the result is checked for dot segments again ("/{{.A}}..{{.B}}")
+	// checkPath is true when the path part of the result is checked for dot segments again: a path
+	// placeholder shares a segment with a literal '.' or '%' ("/{{.A}}..{{.B}}"), or an unescaped host
+	// placeholder can move part of its value into the path ("http://{{.Host}}/users" with "x/../admin")
 	checkPath bool
 	hostStart int
+	// separators are the characters that end a path segment when looking for dot segments
+	separators string
 }
 
 // NewURLPattern parses the received url pattern, as stored in config.Backend.URLPattern
 func NewURLPattern(pattern string, opts URLPatternOptions) *URLPattern {
-	u := &URLPattern{pattern: pattern, escape: opts.EscapeParams}
+	u := &URLPattern{pattern: pattern, escape: opts.EscapeParams, separators: "/"}
+	if opts.BackslashSeparator {
+		u.separators = `/\`
+	}
 	defer u.setCheckPath()
 
 	// hostStart is where the host starts: the literal before it can not end the host
@@ -150,9 +173,13 @@ func NewURLPattern(pattern string, opts URLPatternOptions) *URLPattern {
 }
 
 // setCheckPath enables the check of the path part of the result when a path placeholder is next to
-// a literal with a '.' or a '%' in the same segment
+// a literal with a '.' or a '%' in the same segment, or when a host placeholder is not escaped
 func (u *URLPattern) setCheckPath() {
 	for i, c := range u.chunks {
+		if c.key != "" && c.pos == positionHost && !u.escape {
+			u.checkPath = true
+			return
+		}
 		if c.key == "" || c.pos != positionPath {
 			continue
 		}
@@ -186,8 +213,8 @@ func (u *URLPattern) pathPart(p string) string {
 		if u.hostStart > len(p) {
 			return ""
 		}
-		i := strings.IndexByte(p[u.hostStart:], '/')
-		if i < 0 {
+		i := strings.IndexAny(p[u.hostStart:], "/?#")
+		if i < 0 || p[u.hostStart+i] != '/' {
 			return ""
 		}
 		p = p[u.hostStart+i:]
@@ -265,12 +292,12 @@ func (u *URLPattern) GeneratePath(r *Request) error {
 	result := sb.String()
 	if u.checkPath {
 		p := u.pathPart(result)
-		if isDotSegment(p) {
+		if isDotSegment(p, u.separators) {
 			return ErrDotSegmentParam
 		}
 		if strings.Contains(p, "%") {
 			// an invalid escape of the literals is left to url.Parse, as with any other pattern
-			if d, err := url.PathUnescape(p); err == nil && isDotSegment(d) {
+			if d, err := url.PathUnescape(p); err == nil && isDotSegment(d, u.separators) {
 				return ErrDotSegmentParam
 			}
 		}
@@ -282,7 +309,7 @@ func (u *URLPattern) GeneratePath(r *Request) error {
 func (u *URLPattern) substitute(v string, pos paramPosition) (string, error) {
 	switch pos {
 	case positionPath:
-		if err := checkPathParam(v, u.escape); err != nil {
+		if err := checkPathParam(v, u.escape, u.separators); err != nil {
 			return "", err
 		}
 		if u.escape {
@@ -304,7 +331,7 @@ func (u *URLPattern) substitute(v string, pos paramPosition) (string, error) {
 // "." or ".." segment. When the value is not escaped, a '?' or '#' ends the path part of the value,
 // and an invalid escape returns ErrInvalidEscapeParam: the next chunk of the pattern could complete
 // it ("%2" + "e%2e" is "%2e%2e"), and url.Parse would reject it later anyway.
-func checkPathParam(v string, escaped bool) error {
+func checkPathParam(v string, escaped bool, separators string) error {
 	if !strings.ContainsAny(v, ".%") {
 		return nil
 	}
@@ -313,7 +340,7 @@ func checkPathParam(v string, escaped bool) error {
 			v = v[:i]
 		}
 	}
-	if isDotSegment(v) {
+	if isDotSegment(v, separators) {
 		return ErrDotSegmentParam
 	}
 	if !strings.Contains(v, "%") {
@@ -327,17 +354,18 @@ func checkPathParam(v string, escaped bool) error {
 		}
 		return ErrInvalidEscapeParam
 	}
-	if isDotSegment(d) {
+	if isDotSegment(d, separators) {
 		return ErrDotSegmentParam
 	}
 	return nil
 }
 
 // isDotSegment reports whether any segment of v is "." or "..", ignoring its path parameters:
-// servers like Tomcat drop them before removing dot segments, so "..;x=1" is read as ".."
-func isDotSegment(v string) bool {
+// servers like Tomcat drop them before removing dot segments, so "..;x=1" is read as "..".
+// The segments end at any of the received separators.
+func isDotSegment(v, separators string) bool {
 	for {
-		i := strings.IndexByte(v, '/')
+		i := strings.IndexAny(v, separators)
 		if i < 0 {
 			return isDot(v)
 		}
