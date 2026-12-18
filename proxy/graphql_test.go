@@ -6,14 +6,18 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"reflect"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/luraproject/lura/v3/config"
+	"github.com/luraproject/lura/v3/encoding"
 	"github.com/luraproject/lura/v3/logging"
 	"github.com/luraproject/lura/v3/transport/http/client/graphql"
 )
@@ -97,12 +101,22 @@ func TestNewGraphQLMiddleware_query(t *testing.T) {
 	expectedResponse := &Response{Data: map[string]interface{}{"foo": "bar"}}
 
 	prxy := mw(func(_ context.Context, req *Request) (*Response, error) {
+		// the backend gets the operation from the URL
+		urlQuery := req.URL.Query()
 		request := graphql.GraphQLRequest{
-			Query:         req.Query.Get("query"),
-			OperationName: req.Query.Get("operationName"),
+			Query:         urlQuery.Get("query"),
+			OperationName: urlQuery.Get("operationName"),
 			Variables:     map[string]interface{}{},
 		}
-		json.Unmarshal([]byte(req.Query.Get("variables")), &request.Variables)
+		json.Unmarshal([]byte(urlQuery.Get("variables")), &request.Variables)
+
+		if have := urlQuery.Get("trace"); have != "1" {
+			t.Errorf("unexpected URL query string trace: have %q, want %q", have, "1")
+		}
+		// and the components that read the query strings see it too
+		if !reflect.DeepEqual(req.Query, urlQuery) {
+			t.Errorf("unexpected query strings: have %v, want %v", req.Query, urlQuery)
+		}
 
 		if request.Query != query {
 			t.Errorf("unexpected query: %s", request.Query)
@@ -125,6 +139,9 @@ func TestNewGraphQLMiddleware_query(t *testing.T) {
 			"Foo": "foo",
 			"Bar": "bar",
 		},
+		// the load balancer builds the URL from the query strings
+		URL:     &url.URL{Scheme: "http", Host: "backend.example.com", Path: "/graphql", RawQuery: "trace=1"},
+		Query:   url.Values{"trace": {"1"}},
 		Body:    io.NopCloser(strings.NewReader("")),
 		Headers: map[string][]string{},
 	})
@@ -192,11 +209,77 @@ func TestNewGraphQLMiddleware_sharedRequestMaps(t *testing.T) {
 			}
 			wg.Wait()
 
-			if !reflect.DeepEqual(sharedHeaders, map[string][]string{"Accept": {"application/json"}}) {
-				t.Errorf("the shared headers map was modified: %v", sharedHeaders)
+			if want := map[string][]string{"Accept": {"application/json"}}; !reflect.DeepEqual(sharedHeaders, want) {
+				t.Errorf("the shared headers map was modified: have %v, want %v", sharedHeaders, want)
 			}
-			if !reflect.DeepEqual(sharedQuery, url.Values{"trace": {"1"}}) {
-				t.Errorf("the shared query strings map was modified: %v", sharedQuery)
+			if want := (url.Values{"trace": {"1"}}); !reflect.DeepEqual(sharedQuery, want) {
+				t.Errorf("the shared query strings map was modified: have %v, want %v", sharedQuery, want)
+			}
+		})
+	}
+}
+
+// TestNewGraphQLMiddleware_queryThroughStack checks that the backends of a GET
+// operation receive it in their URL, going through the whole proxy stack.
+func TestNewGraphQLMiddleware_queryThroughStack(t *testing.T) {
+	for _, backends := range []int{1, 2} {
+		t.Run(strconv.Itoa(backends), func(t *testing.T) {
+			received := make(chan url.Values, backends)
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				received <- r.URL.Query()
+				w.Header().Set("Content-Type", "application/json")
+				w.Write([]byte(`{"data":{}}`))
+			}))
+			defer ts.Close()
+
+			cfg := &config.EndpointConfig{
+				Endpoint:    "/user/{id}",
+				Method:      "GET",
+				Timeout:     time.Second,
+				QueryString: []string{"trace"},
+			}
+			for i := 0; i < backends; i++ {
+				cfg.Backend = append(cfg.Backend, &config.Backend{
+					URLPattern: "/graphql",
+					Host:       []string{ts.URL},
+					Method:     "GET",
+					Group:      "user" + strconv.Itoa(i),
+					Decoder:    encoding.JSONDecoder,
+					ExtraConfig: config.ExtraConfig{
+						graphql.Namespace: map[string]interface{}{
+							"type":      "query",
+							"method":    "get",
+							"query":     "query getUser($id: ID!) { user(id: $id) { id } }",
+							"variables": map[string]interface{}{"id": "{id}"},
+						},
+					},
+				})
+			}
+			prxy, err := DefaultFactory(logging.NoOp).New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := prxy(context.Background(), &Request{
+				Method:  "GET",
+				Params:  map[string]string{"Id": "42"},
+				Headers: map[string][]string{},
+				Query:   url.Values{"trace": {"1"}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			for i := 0; i < backends; i++ {
+				q := <-received
+				if have, want := q.Get("query"), "query getUser($id: ID!) { user(id: $id) { id } }"; have != want {
+					t.Errorf("backend #%d: unexpected query: have %q, want %q", i, have, want)
+				}
+				if have, want := q.Get("variables"), `{"id":"42"}`; have != want {
+					t.Errorf("backend #%d: unexpected variables: have %q, want %q", i, have, want)
+				}
+				if have := q.Get("trace"); have != "1" {
+					t.Errorf("backend #%d: unexpected trace: have %q, want %q", i, have, "1")
+				}
 			}
 		})
 	}

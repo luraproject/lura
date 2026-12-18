@@ -113,14 +113,3 @@ func CloneRequestParams(params map[string]string) map[string]string {
 	}
 	return m
 }
-
-// CloneRequestQuery returns a copy of the received request query strings
-func CloneRequestQuery(query url.Values) url.Values {
-	m := make(url.Values, len(query))
-	for k, vs := range query {
-		tmp := make([]string, len(vs))
-		copy(tmp, vs)
-		m[k] = tmp
-	}
-	return m
-}
