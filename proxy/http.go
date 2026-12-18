@@ -147,7 +147,8 @@ func NewRequestBuilderMiddlewareWithLogger(logger logging.Logger, remote *config
 
 func newRequestBuilderMiddleware(l logging.Logger, remote *config.Backend) Middleware {
 	pattern := NewURLPattern(remote.URLPattern, URLPatternOptions{
-		EscapeParams: EscapeURLParams(remote.ExtraConfig),
+		EscapeParams:       EscapeURLParams(remote.ExtraConfig),
+		BackslashSeparator: RejectBackslashDotSegments(remote.ExtraConfig),
 		// a host like "https:/" is completed by the first segment of the pattern
 		HostInPattern: len(remote.Host) == 1 && strings.HasSuffix(remote.Host[0], ":/"),
 	})
