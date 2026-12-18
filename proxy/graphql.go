@@ -96,19 +96,25 @@ func NewGraphQLMiddleware(logger logging.Logger, remote *config.Backend) Middlew
 
 				req.Body = io.NopCloser(bytes.NewReader([]byte{}))
 				req.Method = string(opt.Method)
-				req.Headers["Content-Length"] = []string{"0"}
+				headers := copyHeaders(req.Headers, 2)
+				headers["Content-Length"] = []string{"0"}
 				// even when there is no content, we just set the content-type
 				// header to be safe if the server side checks it:
-				req.Headers["Content-Type"] = []string{"application/json"}
-				if req.Query != nil {
-					for k, vs := range q {
-						for _, v := range vs {
-							req.Query.Add(k, v)
-						}
+				headers["Content-Type"] = []string{"application/json"}
+				req.Headers = headers
+
+				// the load balancer has already built the URL of this backend
+				// from the query strings, so the operation goes into the URL.
+				// The query strings get it too, in a copy of their own, for the
+				// components that read them
+				if encoded := q.Encode(); req.URL != nil && encoded != "" {
+					if req.URL.RawQuery != "" {
+						req.URL.RawQuery += "&" + encoded
+					} else {
+						req.URL.RawQuery = encoded
 					}
-				} else {
-					req.Query = q
 				}
+				req.Query = addQuery(req.Query, q)
 
 				return next[0](ctx, req)
 			}
@@ -122,10 +128,42 @@ func NewGraphQLMiddleware(logger logging.Logger, remote *config.Backend) Middlew
 
 			req.Body = io.NopCloser(bytes.NewReader(b))
 			req.Method = string(opt.Method)
-			req.Headers["Content-Length"] = []string{strconv.Itoa(len(b))}
-			req.Headers["Content-Type"] = []string{"application/json"}
+			headers := copyHeaders(req.Headers, 2)
+			headers["Content-Length"] = []string{strconv.Itoa(len(b))}
+			headers["Content-Type"] = []string{"application/json"}
+			req.Headers = headers
 
 			return next[0](ctx, req)
 		}
 	}
+}
+
+// copyHeaders returns a copy of headers with room for extra entries. The
+// headers map can be shared with the other backends of a parallel endpoint,
+// so the middleware writes into its own copy. The values are shared with the
+// incoming request, so the entries of the copy must be replaced, never modified.
+func copyHeaders(headers map[string][]string, extra int) map[string][]string {
+	m := make(map[string][]string, len(headers)+extra)
+	for k, vs := range headers {
+		m[k] = vs
+	}
+	return m
+}
+
+// addQuery returns a copy of query with the values of q added. The query
+// strings map can be shared with the other backends of a parallel endpoint, so
+// neither the map nor its values are modified. q belongs to the caller, so its
+// values are used as they are.
+func addQuery(query, q url.Values) url.Values {
+	m := make(url.Values, len(query)+len(q))
+	for k, vs := range query {
+		m[k] = vs
+	}
+	for k, vs := range q {
+		if current := m[k]; len(current) > 0 {
+			vs = append(append(make([]string, 0, len(current)+len(vs)), current...), vs...)
+		}
+		m[k] = vs
+	}
+	return m
 }
