@@ -109,14 +109,7 @@ func NewGraphQLMiddleware(logger logging.Logger, remote *config.Backend) Middlew
 				// the URL query stays as it is. The query strings get it too,
 				// in a copy of their own, for the components that read them
 				if encoded := q.Encode(); req.URL != nil && encoded != "" {
-					if hasGraphQLKey(req.Query) {
-						req.URL.RawQuery = removeGraphQLKeys(req.URL.RawQuery)
-					}
-					if req.URL.RawQuery != "" {
-						req.URL.RawQuery += "&" + encoded
-					} else {
-						req.URL.RawQuery = encoded
-					}
+					addOperationToURL(req.URL, req.Query, encoded)
 				}
 				req.Query = addQuery(req.Query, q)
 
@@ -170,6 +163,19 @@ func addQuery(query, q url.Values) url.Values {
 		m[k] = vs
 	}
 	return m
+}
+
+// addOperationToURL appends the encoded operation to the query of u, after
+// removing the operation the client sends in its query strings.
+func addOperationToURL(u *url.URL, query url.Values, encoded string) {
+	if hasGraphQLKey(query) {
+		u.RawQuery = removeGraphQLKeys(u.RawQuery)
+	}
+	if u.RawQuery == "" {
+		u.RawQuery = encoded
+		return
+	}
+	u.RawQuery += "&" + encoded
 }
 
 // graphQLKeys are the query strings of a GraphQL operation sent with GET.
