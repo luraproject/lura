@@ -105,9 +105,13 @@ func NewGraphQLMiddleware(logger logging.Logger, remote *config.Backend) Middlew
 
 				// the load balancer has already built the URL of this backend
 				// from the query strings, so the operation goes into the URL.
-				// The query strings get it too, in a copy of their own, for the
-				// components that read them
+				// It replaces the operation the client sends, and the rest of
+				// the URL query stays as it is. The query strings get it too,
+				// in a copy of their own, for the components that read them
 				if encoded := q.Encode(); req.URL != nil && encoded != "" {
+					if hasGraphQLKey(req.Query) {
+						req.URL.RawQuery = removeGraphQLKeys(req.URL.RawQuery)
+					}
 					if req.URL.RawQuery != "" {
 						req.URL.RawQuery += "&" + encoded
 					} else {
@@ -166,4 +170,49 @@ func addQuery(query, q url.Values) url.Values {
 		m[k] = vs
 	}
 	return m
+}
+
+// graphQLKeys are the query strings of a GraphQL operation sent with GET.
+var graphQLKeys = [...]string{"query", "operationName", "variables"}
+
+// hasGraphQLKey reports whether the query strings have any key of a GraphQL
+// operation.
+func hasGraphQLKey(query url.Values) bool {
+	for _, k := range graphQLKeys {
+		if _, ok := query[k]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// removeGraphQLKeys returns rawQuery without the pairs of a GraphQL operation.
+// The other pairs keep their order and their encoding.
+func removeGraphQLKeys(rawQuery string) string {
+	var b strings.Builder
+	b.Grow(len(rawQuery))
+	first := true
+	for rawQuery != "" {
+		var pair string
+		pair, rawQuery, _ = strings.Cut(rawQuery, "&")
+		key, _, _ := strings.Cut(pair, "=")
+		if k, err := url.QueryUnescape(key); err == nil && isGraphQLKey(k) {
+			continue
+		}
+		if !first {
+			b.WriteByte('&')
+		}
+		first = false
+		b.WriteString(pair)
+	}
+	return b.String()
+}
+
+func isGraphQLKey(key string) bool {
+	for _, k := range graphQLKeys {
+		if k == key {
+			return true
+		}
+	}
+	return false
 }

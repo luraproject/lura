@@ -284,3 +284,128 @@ func TestNewGraphQLMiddleware_queryThroughStack(t *testing.T) {
 		})
 	}
 }
+
+// TestNewGraphQLMiddleware_clientOperationThroughStack checks that the backends
+// of a GET operation get the configured operation instead of the one the client
+// sends, and the rest of the URL query as it was.
+func TestNewGraphQLMiddleware_clientOperationThroughStack(t *testing.T) {
+	const query = "query getUser($id: ID!) { user(id: $id) { id } }"
+	for _, tc := range []struct {
+		name      string
+		variables map[string]interface{}
+		want      url.Values
+	}{
+		{
+			name:      "with variables",
+			variables: map[string]interface{}{"id": "{id}"},
+			want:      url.Values{"query": {query}, "variables": {`{"id":"42"}`}},
+		},
+		{
+			name: "without variables",
+			want: url.Values{"query": {query}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			received := make(chan string, 1)
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				received <- r.URL.RawQuery
+				w.Header().Set("Content-Type", "application/json")
+				w.Write([]byte(`{"data":{}}`))
+			}))
+			defer ts.Close()
+
+			extra := map[string]interface{}{
+				"type":   "query",
+				"method": "get",
+				"query":  query,
+			}
+			if tc.variables != nil {
+				extra["variables"] = tc.variables
+			}
+			cfg := &config.EndpointConfig{
+				Endpoint:    "/user/{id}",
+				Method:      "GET",
+				Timeout:     time.Second,
+				QueryString: []string{"query", "operationName", "variables", "trace"},
+				Backend: []*config.Backend{{
+					URLPattern:  "/graphql?z=1&flag&s=a%20b",
+					Host:        []string{ts.URL},
+					Method:      "GET",
+					Decoder:     encoding.JSONDecoder,
+					ExtraConfig: config.ExtraConfig{graphql.Namespace: extra},
+				}},
+			}
+			prxy, err := DefaultFactory(logging.NoOp).New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := prxy(context.Background(), &Request{
+				Method:  "GET",
+				Params:  map[string]string{"Id": "42"},
+				Headers: map[string][]string{},
+				Query: url.Values{
+					"query":         {"{ users { id } }"},
+					"operationName": {"other"},
+					"variables":     {`{"id":"1"}`},
+					"trace":         {"1"},
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			if have, want := <-received, "z=1&flag&s=a%20b&trace=1&"+tc.want.Encode(); have != want {
+				t.Errorf("unexpected backend query: have %q, want %q", have, want)
+			}
+		})
+	}
+}
+
+// TestNewGraphQLMiddleware_clientOperationQueryStrings checks that the query
+// strings keep the operation the client sends, followed by the configured one,
+// for the components that read them.
+func TestNewGraphQLMiddleware_clientOperationQueryStrings(t *testing.T) {
+	const query = "{ me { id } }"
+	mw := NewGraphQLMiddleware(logging.NoOp, &config.Backend{
+		ExtraConfig: config.ExtraConfig{
+			graphql.Namespace: map[string]interface{}{
+				"method": "get",
+				"type":   "query",
+				"query":  query,
+			},
+		},
+	})
+
+	prxy := mw(func(_ context.Context, req *Request) (*Response, error) {
+		want := url.Values{
+			"query":         {"{ users { id } }", query},
+			"operationName": {"other"},
+			"trace":         {"1"},
+		}
+		if !reflect.DeepEqual(req.Query, want) {
+			t.Errorf("unexpected query strings: have %v, want %v", req.Query, want)
+		}
+		if have, want := req.URL.RawQuery, "trace=1&query=%7B+me+%7B+id+%7D+%7D"; have != want {
+			t.Errorf("unexpected URL query: have %q, want %q", have, want)
+		}
+		return &Response{}, nil
+	})
+
+	if _, err := prxy(context.Background(), &Request{
+		URL: &url.URL{
+			Scheme:   "http",
+			Host:     "backend.example.com",
+			Path:     "/graphql",
+			RawQuery: "operationName=other&query=%7B+users+%7B+id+%7D+%7D&trace=1",
+		},
+		Query: url.Values{
+			"query":         {"{ users { id } }"},
+			"operationName": {"other"},
+			"trace":         {"1"},
+		},
+		Body:    io.NopCloser(strings.NewReader("")),
+		Headers: map[string][]string{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
