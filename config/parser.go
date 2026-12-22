@@ -213,6 +213,7 @@ func (p *parseableServiceConfig) normalize() ServiceConfig {
 			CipherSuites:             p.TLS.CipherSuites,
 			EnableMTLS:               p.TLS.EnableMTLS,
 			DisableSystemCaPool:      p.TLS.DisableSystemCaPool,
+			DisableKeysAsClientCA:    p.TLS.DisableKeysAsClientCA,
 		}
 		for _, k := range p.TLS.Keys {
 			cfg.TLS.Keys = append(cfg.TLS.Keys, TLSKeyPair(k))
@@ -267,6 +268,7 @@ type parseableTLS struct {
 	EnableMTLS               bool                  `json:"enable_mtls"`
 	DisableSystemCaPool      bool                  `json:"disable_system_ca_pool"`
 	Keys                     []parseableTLSKeyPair `json:"keys"`
+	DisableKeysAsClientCA    bool                  `json:"disable_keys_as_client_ca"`
 }
 
 type parseableClientTLS struct {
