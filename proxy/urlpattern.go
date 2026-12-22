@@ -109,10 +109,13 @@ type URLPattern struct {
 	size    int
 	// static is true when the pattern has no placeholders
 	static bool
-	// checkPath is true when the path part of the result is checked for dot segments again: a path
-	// placeholder shares a segment with a literal '.' or '%' ("/{{.A}}..{{.B}}"), or an unescaped host
-	// placeholder can move part of its value into the path ("http://{{.Host}}/users" with "x/../admin")
+	// checkPath is true when the path part of the result is checked for dot segments again, because
+	// a path placeholder shares a segment with a literal '.' or '%' ("/{{.A}}..{{.B}}")
 	checkPath bool
+	// checkHost is true when the host placeholders are not escaped: a host value with a '/' moves part
+	// of the value into the path ("http://{{.Host}}/users" with "x/../admin"), so the requests with
+	// one of those values get the check of checkPath
+	checkHost bool
 	hostStart int
 	// separators are the characters that end a path segment when looking for dot segments
 	separators string
@@ -173,14 +176,15 @@ func NewURLPattern(pattern string, opts URLPatternOptions) *URLPattern {
 }
 
 // setCheckPath enables the check of the path part of the result when a path placeholder is next to
-// a literal with a '.' or a '%' in the same segment, or when a host placeholder is not escaped
+// a literal with a '.' or a '%' in the same segment, and the check of the requests with a '/' in a
+// host value when the host placeholders are not escaped
 func (u *URLPattern) setCheckPath() {
 	for i, c := range u.chunks {
 		if c.key != "" && c.pos == positionHost && !u.escape {
-			u.checkPath = true
-			return
+			u.checkHost = true
+			continue
 		}
-		if c.key == "" || c.pos != positionPath {
+		if u.checkPath || c.key == "" || c.pos != positionPath {
 			continue
 		}
 		if i > 0 && u.chunks[i-1].key == "" {
@@ -190,7 +194,7 @@ func (u *URLPattern) setCheckPath() {
 			}
 			if strings.ContainsAny(l, ".%") {
 				u.checkPath = true
-				return
+				continue
 			}
 		}
 		if i+1 < len(u.chunks) && u.chunks[i+1].key == "" {
@@ -200,7 +204,7 @@ func (u *URLPattern) setCheckPath() {
 			}
 			if strings.ContainsAny(l, ".%") {
 				u.checkPath = true
-				return
+				continue
 			}
 		}
 	}
@@ -210,14 +214,23 @@ func (u *URLPattern) setCheckPath() {
 // and before the query string
 func (u *URLPattern) pathPart(p string) string {
 	if u.hostStart > 0 {
-		if u.hostStart > len(p) {
+		start := u.hostStart
+		if start > 1 {
+			// a placeholder in the scheme moves the host: the first "://" of the result ends the scheme
+			j := strings.Index(p, "://")
+			if j < 0 {
+				return ""
+			}
+			start = j + 3
+		}
+		if start > len(p) {
 			return ""
 		}
-		i := strings.IndexAny(p[u.hostStart:], "/?#")
-		if i < 0 || p[u.hostStart+i] != '/' {
+		i := strings.IndexAny(p[start:], "/?#")
+		if i < 0 || p[start+i] != '/' {
 			return ""
 		}
-		p = p[u.hostStart+i:]
+		p = p[start+i:]
 	}
 	if i := strings.IndexAny(p, "?#"); i >= 0 {
 		p = p[:i]
@@ -259,6 +272,7 @@ func (u *URLPattern) GeneratePath(r *Request) error {
 	var values [8]string
 	vs := values[:0]
 	size := u.size
+	check := u.checkPath
 	for _, c := range u.chunks {
 		if c.key == "" {
 			continue
@@ -273,6 +287,9 @@ func (u *URLPattern) GeneratePath(r *Request) error {
 		v, err := u.substitute(v, c.pos)
 		if err != nil {
 			return err
+		}
+		if u.checkHost && c.pos == positionHost && strings.IndexByte(v, '/') >= 0 {
+			check = true
 		}
 		vs = append(vs, v)
 		size += len(v)
@@ -290,7 +307,7 @@ func (u *URLPattern) GeneratePath(r *Request) error {
 		i++
 	}
 	result := sb.String()
-	if u.checkPath {
+	if check {
 		p := u.pathPart(result)
 		if isDotSegment(p, u.separators) {
 			return ErrDotSegmentParam
@@ -365,7 +382,12 @@ func checkPathParam(v string, escaped bool, separators string) error {
 // The segments end at any of the received separators.
 func isDotSegment(v, separators string) bool {
 	for {
-		i := strings.IndexAny(v, separators)
+		var i int
+		if len(separators) == 1 {
+			i = strings.IndexByte(v, separators[0])
+		} else {
+			i = strings.IndexAny(v, separators)
+		}
 		if i < 0 {
 			return isDot(v)
 		}
