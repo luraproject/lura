@@ -3,6 +3,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -750,24 +751,49 @@ func TestParseTLSConfig_disableKeysAsClientCA(t *testing.T) {
 		{"disabled, system pool: client from the tls.keys chain", true, false, fromServerInt, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tlsConfig := ParseTLSConfig(&config.TLS{
+			buf := new(bytes.Buffer)
+			logger, err := logging.NewLogger("WARNING", buf, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			tlsConfig := ParseTLSConfigWithLogger(&config.TLS{
 				EnableMTLS:            true,
 				DisableSystemCaPool:   tc.disableSystemCaPool,
 				DisableKeysAsClientCA: tc.disableKeysAsClientCA,
 				CaCerts:               []string{caCerts},
 				Keys:                  []config.TLSKeyPair{{PublicKey: fullchain, PrivateKey: "unused"}},
-			})
+			}, logger)
 			if tlsConfig == nil || tlsConfig.ClientCAs == nil {
 				t.Fatal("mTLS enabled without a client CA pool")
 			}
 			if tlsConfig.ClientAuth != tls.RequireAndVerifyClientCert {
 				t.Errorf("unexpected client auth: have %v, want %v", tlsConfig.ClientAuth, tls.RequireAndVerifyClientCert)
 			}
-			_, err := tc.client.cert.Verify(x509.VerifyOptions{Roots: tlsConfig.ClientCAs, KeyUsages: clientEKU})
+			// skipcq: GO-S1031 the test only checks which CAs are in the pool; the generated certificates have no revocation data
+			_, err = tc.client.cert.Verify(x509.VerifyOptions{Roots: tlsConfig.ClientCAs, KeyUsages: clientEKU})
 			if accepted := err == nil; accepted != tc.accepted {
 				t.Errorf("client certificate accepted: have %v, want %v (verify error: %v)", accepted, tc.accepted, err)
 			}
+			warned := strings.Contains(buf.String(), "tls.disable_keys_as_client_ca")
+			if want := !tc.disableKeysAsClientCA; warned != want {
+				t.Errorf("warning logged: have %v, want %v (log: %q)", warned, want, buf.String())
+			}
 		})
+	}
+}
+
+func TestParseTLSConfig_noKeysNoWarning(t *testing.T) {
+	buf := new(bytes.Buffer)
+	logger, err := logging.NewLogger("WARNING", buf, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsConfig := ParseTLSConfigWithLogger(&config.TLS{EnableMTLS: true, DisableSystemCaPool: true}, logger)
+	if tlsConfig == nil || tlsConfig.ClientCAs == nil {
+		t.Fatal("mTLS enabled without a client CA pool")
+	}
+	if strings.Contains(buf.String(), "tls.disable_keys_as_client_ca") {
+		t.Errorf("unexpected warning without tls.keys: %q", buf.String())
 	}
 }
 
